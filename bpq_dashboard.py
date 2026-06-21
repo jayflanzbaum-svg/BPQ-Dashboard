@@ -43,6 +43,9 @@ LOCATION  = "Delray Beach, FL"
 # Outlook web URL — compose a new email. Change to outlook.live.com if personal account.
 OUTLOOK_URL = "https://outlook.office.com/mail/deeplink/compose"
 
+# BPQ-Alt-Webmail compose deep-link base — used for Winlink gateway user links.
+WEBMAIL_URL = "http://127.0.0.1:8010/bpq-alt-webmail.html"
+
 CACHE_FILE    = "qrz_cache.json"
 QRZ_URL       = "https://xmldata.qrz.com/xml/current/"
 QRZ_THROTTLE  = 0.5   # seconds between requests
@@ -437,8 +440,16 @@ def parse_cms_access(files, s: Stats):
                             "grid":"","client":"","dates":[],"modes":set(),"msgs":0
                         }
                     s.gateway_users[base]["sessions"] += 1
-                    if session_date not in s.gateway_users[base]["dates"]:
-                        s.gateway_users[base]["dates"].append(session_date)
+                    # Track gateway-specific activity dates in ISO form, derived
+                    # from the session's LOCAL date, so the dashboard's date-window
+                    # filter can tell a real gateway session apart from this
+                    # station's BBS-only activity.
+                    try:
+                        _giso = datetime.strptime("20" + session_date, "%Y%m%d").strftime("%Y-%m-%d")
+                    except ValueError:
+                        _giso = session_date
+                    if _giso not in s.gateway_users[base]["dates"]:
+                        s.gateway_users[base]["dates"].append(_giso)
                     s.record_active(base, session_date)
                     s.daily[session_date]["gw"].add(base)
                     s.daily[session_date]["unique"].add(base)
@@ -765,6 +776,20 @@ def email_cell(email: str, call: str) -> str:
                 f"{edit_btn}</td>")
 
 
+def winlink_cell(call: str) -> str:
+    """Return a table cell with a Winlink compose link via BPQ-Alt-Webmail."""
+    import urllib.parse
+    env = ("<svg xmlns='http://www.w3.org/2000/svg' width='15' height='15' viewBox='0 0 24 24' "
+           "fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'>"
+           "<rect x='2' y='4' width='20' height='16' rx='2'/><polyline points='22,4 12,13 2,4'/></svg>")
+    params = urllib.parse.urlencode({"to": f"{call}@winlink.org", "type": "P"})
+    href   = f"{WEBMAIL_URL}#compose?{params}"
+    addr   = f"{call}@winlink.org"
+    return (f"<td style='text-align:center;white-space:nowrap'>"
+            f"<a href='{href}' target='bpq-alt-webmail' title='Compose Winlink message to {addr}' "
+            f"style='color:#8b5cf6;vertical-align:middle;text-decoration:none'>{env}</a></td>")
+
+
 def pct(a, b):
     return int(100 * a / b) if b else 0
 
@@ -1056,8 +1081,14 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
                 dist_sort = mi
             except Exception:
                 pass
-        # Dates active
-        dates_active = sorted(s.station_dates.get(call, set()))
+        # Dates active on the GATEWAY specifically (not this station's BBS
+        # activity) — so the date-window filter only shows them as a gateway
+        # user on days they actually used N4SFL-10 as an RMS. For stations
+        # whose CMS logs have rotated away we have no gateway-specific dates;
+        # fall back to overall activity dates so they still filter sensibly
+        # (an empty list would make the JS show them in every window).
+        gw_dates    = sorted(set(gv.get("dates", [])))
+        dates_active = gw_dates if gw_dates else sorted(s.station_dates.get(call, set()))
         sessions    = gv["sessions"]
         loc_sort    = loc.lower() if loc != "—" else "zzz"
         mode_sort = " ".join(sorted(modes)) if modes else "zzz"
@@ -1065,7 +1096,6 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
         total_bytes = gv.get("bytes_sent",0) + gv.get("bytes_rcvd",0)
         msgs_count  = gv.get("msgs", 0)
         data_str    = fmt_bytes(total_bytes)
-        gw_email  = gc.get("email","") if gc else ""
         gw_call_h = f"<a href='https://www.qrz.com/db/{call}' target='_blank' style='color:inherit;text-decoration:none' title='QRZ page'>{call}</a>" if gc else call
         gw_rows += (
             f"<tr data-call='{call}' data-dates='{','.join(dates_active)}'>"
@@ -1077,7 +1107,7 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
             f"<td style='text-align:center' data-v='{sessions}'>{sessions}</td>"
             f"<td style='text-align:center' data-v='{msgs_count}'>{msgs_count if msgs_count else '—'}</td>"
             f"<td style='text-align:right;font-size:.8em' data-v='{total_bytes}'>{data_str}</td>"
-            f"{email_cell(gw_email, call)}"
+            f"{winlink_cell(call)}"
             f"<td style='text-align:center;white-space:nowrap'>"
             f"<span class='wlc-status' id='wlc-{call}'></span>"
             f"<button onclick=\"openWelcome('{call}')\" title='Compose welcome message' "
@@ -1921,7 +1951,7 @@ body.dark #wlc-text,body.dark #em-input{{background:#0f172a;border-color:#334155
       <th class="sort" data-col="5" onclick="sortGw(this)">Sessions</th>
       <th class="sort" data-col="6" onclick="sortGw(this)">Messages</th>
       <th class="sort" data-col="7" onclick="sortGw(this)">Data</th>
-      <th>Email</th>
+      <th>Winlink</th>
       <th>Welcome</th>
     </tr>
     <tbody id="gw-tbody">{gw_rows}</tbody>
@@ -3127,6 +3157,8 @@ def db_open(script_dir: Path):
             client TEXT DEFAULT '', modes TEXT DEFAULT '');
         CREATE TABLE IF NOT EXISTS station_dates(
             call TEXT, iso TEXT, PRIMARY KEY(call,iso));
+        CREATE TABLE IF NOT EXISTS gateway_dates(
+            call TEXT, iso TEXT, PRIMARY KEY(call,iso));
         CREATE TABLE IF NOT EXISTS forward_peers(
             peer TEXT, iso TEXT, attempts INTEGER DEFAULT 0,
             successes INTEGER DEFAULT 0, modes TEXT DEFAULT '',
@@ -3192,6 +3224,13 @@ def db_load(conn, s: Stats):
             if not gv.get("grid")   and row["grid"]:   gv["grid"]   = row["grid"]
             if not gv.get("client") and row["client"]: gv["client"] = row["client"]
             gv["modes"].update((row["modes"] or "").split(",")); gv["modes"].discard("")
+
+    for row in c.execute("SELECT * FROM gateway_dates"):
+        call = row["call"]
+        if call in s.gateway_users:
+            d = s.gateway_users[call].setdefault("dates", [])
+            if row["iso"] not in d:
+                d.append(row["iso"])
 
     for row in c.execute("SELECT * FROM station_dates"):
         s.station_dates.setdefault(row["call"], set()).add(row["iso"])
@@ -3277,6 +3316,10 @@ def db_save(conn, s: Stats):
                   (call, gv["sessions"], gv["bytes_sent"], gv["bytes_rcvd"],
                    gv.get("msgs",0), gv.get("grid",""), gv.get("client",""),
                    ",".join(gv.get("modes",set()))))
+
+    for call, gv in s.gateway_users.items():
+        for iso in gv.get("dates", []):
+            c.execute("INSERT OR IGNORE INTO gateway_dates(call,iso) VALUES(?,?)", (call,iso))
 
     for call, dates in s.station_dates.items():
         for iso in dates:
@@ -3589,7 +3632,7 @@ def main():
     print(f"    Map stations: {resolved+1}")
     print(f"\n-- Gateway users & dates ---------------------------")
     for call, gv in sorted(s.gateway_users.items()):
-        dates = sorted(s.station_dates.get(call, set()))
+        dates = sorted(set(gv.get("dates", [])))
         print(f"  {call:12s}  sessions={gv['sessions']}  dates={dates}")
     print(f"\n-- BBS callers -------------------------------------")
     for call, cv in sorted(s.bbs_callers.items()):
