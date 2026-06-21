@@ -1168,10 +1168,20 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
             "title": f"{best[0]}: best forwarding partner",
             "body": f"{best[1]['successes']} successful forwards, {pct(best[1]['successes'],best[1]['attempts'])}% success rate."
         })
+    # alerts/infos may be plain strings (legacy) or rich dicts with
+    # type/date/title/body (e.g. outage cards from the reachability log).
     for a in s.alerts:
-        events_list.append({"type":"warn","date":"","title":a,"body":""})
+        if isinstance(a, dict):
+            events_list.append({"type": a.get("type","warn"), "date": a.get("date",""),
+                                "title": a.get("title",""), "body": a.get("body","")})
+        else:
+            events_list.append({"type":"warn","date":"","title":a,"body":""})
     for i in s.infos:
-        events_list.append({"type":"ok","date":"","title":i,"body":""})
+        if isinstance(i, dict):
+            events_list.append({"type": i.get("type","ok"), "date": i.get("date",""),
+                                "title": i.get("title",""), "body": i.get("body","")})
+        else:
+            events_list.append({"type":"ok","date":"","title":i,"body":""})
     if not events_list:
         events_list.append({"type":"ok","date":"","title":"No significant issues detected","body":""})
 
@@ -3136,6 +3146,64 @@ def read_node_state(script_dir: Path) -> dict:
         return defaults
 
 
+def _humanize_outage(seconds: int) -> str:
+    """Short human duration for outage cards: '4 min', '1 hr 12 min', '2 days 3 hr'."""
+    seconds = int(seconds)
+    if seconds < 60:
+        return f"{seconds} sec"
+    m, s = divmod(seconds, 60)
+    if m < 60:
+        return f"{m} min"
+    h, m = divmod(m, 60)
+    if h < 24:
+        return f"{h} hr {m} min" if m else f"{h} hr"
+    d, h = divmod(h, 24)
+    unit = "day" if d == 1 else "days"
+    return f"{d} {unit} {h} hr" if h else f"{d} {unit}"
+
+
+def parse_reachability_log(path, min_seconds: int = 180) -> list:
+    """Parse the reachability log written by dashboard_server.py and return the
+    list of *significant* node outages — those lasting at least min_seconds. The
+    probe runs every 60s and the default alert threshold is 3 consecutive
+    failures (~180s), so this filters out single-probe blips while keeping any
+    outage long enough to have mattered. An in-progress outage is always kept.
+
+    Each record: {"start": datetime, "end": datetime|None,
+                  "duration_s": int, "ongoing": bool}. Most-recent first."""
+    line_re = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]\s+(.*)$")
+    outages, open_start = [], None
+    try:
+        if not path.exists():
+            return []
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                m = line_re.match(line.strip())
+                if not m:
+                    continue
+                try:
+                    ts = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")
+                except ValueError:
+                    continue
+                msg = m.group(2)
+                if "-> unreachable" in msg or "probe: unreachable" in msg:
+                    if open_start is None:
+                        open_start = ts
+                elif "-> reachable" in msg or "probe: reachable" in msg:
+                    if open_start is not None:
+                        outages.append({"start": open_start, "end": ts,
+                                        "duration_s": int((ts - open_start).total_seconds()),
+                                        "ongoing": False})
+                        open_start = None
+    except Exception:
+        return []
+    if open_start is not None:
+        outages.append({"start": open_start, "end": None, "duration_s": 0, "ongoing": True})
+    sig = [o for o in outages if o["ongoing"] or o["duration_s"] >= min_seconds]
+    sig.sort(key=lambda o: o["start"], reverse=True)
+    return sig
+
+
 # ─── HISTORY DATABASE ────────────────────────────────────────────────────────────
 DB_FILE = "bpq_history.db"
 
@@ -3583,6 +3651,32 @@ def main():
             print(f"  Ports: {len(node_ports)}  Active sessions: {len(node_users)}")
         else:
             print("  Node fetch returned no data (probe state may be stale)")
+
+    # Surface significant node outages (from the server's reachability log) as
+    # dated cards in the events panel. Single-probe blips are filtered out.
+    outages = parse_reachability_log(script_dir / "bpq_reachability.log")
+    for o in outages:
+        start_d = o["start"].strftime("%Y-%m-%d")
+        start_t = o["start"].strftime("%I:%M %p").lstrip("0")
+        if o["ongoing"]:
+            s.alerts.append({
+                "type": "warn", "date": start_d,
+                "title": "BBS outage in progress",
+                "body": f"Node went unreachable at {start_t} on {start_d} and has not recovered."})
+        else:
+            end_d = o["end"].strftime("%Y-%m-%d")
+            end_t = o["end"].strftime("%I:%M %p").lstrip("0")
+            dur   = _humanize_outage(o["duration_s"])
+            if end_d == start_d:
+                body = f"Node unreachable from {start_t} to {end_t} on {start_d}."
+            else:
+                body = f"Node unreachable from {start_t} on {start_d} to {end_t} on {end_d}."
+            s.alerts.append({
+                "type": "warn", "date": start_d,
+                "title": f"BBS outage — unreachable for {dur}",
+                "body": body})
+    if outages:
+        print(f"  Reachability log: {len(outages)} significant outage(s) surfaced")
 
     print("\nBuilding HTML...")
     # Load manually entered emails from DB
