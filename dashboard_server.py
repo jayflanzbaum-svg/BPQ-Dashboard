@@ -53,7 +53,7 @@ _node_state_lock = threading.Lock()
 _notify_cfg      = {}     # populated at startup from [notifications] in cfg
 
 # ─── Modem (Direwolf) monitoring ──────────────────────────────────────────────
-MODEM_PROBE_TIMEOUT    = 2     # TCP connect timeout, seconds
+MODEM_PROBE_TIMEOUT    = 2     # base seconds for the process-liveness probe
 MODEM_FAIL_THRESHOLD   = 2     # consecutive failed probes before a modem is "down"
 MODEM_RESTART_MAX      = 3     # give up + escalate after this many restarts per outage
 MODEM_RESTART_COOLDOWN = 90    # min seconds between restart attempts (≥ one probe cycle)
@@ -457,15 +457,39 @@ def _log_modem(name, msg):
         pass
 
 
-def _probe_modem_tcp(host, port):
-    """True if a TCP connection to the modem's KISS/AGW port succeeds — i.e.
-    Direwolf is running and serving. A downed/crashed Direwolf closes the port."""
-    import socket
+def _probe_modem_proc(m):
+    """True if a Direwolf process for this modem is running.
+
+    We deliberately do NOT open a TCP socket to the KISS port. Direwolf treats
+    every connection to its KISS TCP port (e.g. 8001) as a client application
+    "attaching", and the disconnect as that client "going away". Probing the
+    port therefore steals/juggles Direwolf's limited KISS client slots and
+    eventually knocks BPQ32's own attachment loose — which only recovers with a
+    full BPQ32 reboot. Instead, ask Windows whether the process is alive.
+
+    When a config path is set we match it (by basename) on the process command
+    line so multiple Direwolf instances are told apart; otherwise we fall back
+    to a plain image-name check. On probe *error* (couldn't determine) we return
+    True to avoid false 'down' → spurious restarts; the debounce threshold
+    handles genuine transient failures."""
+    timeout = MODEM_PROBE_TIMEOUT + 8
+    config  = (m.get("config") or "").strip()
     try:
-        with socket.create_connection((host, int(port)), timeout=MODEM_PROBE_TIMEOUT):
-            return True
-    except Exception:
-        return False
+        if config:
+            needle = os.path.basename(config).lower()
+            ps = ("Get-CimInstance Win32_Process -Filter \"Name='direwolf.exe'\" "
+                  "| Select-Object -ExpandProperty CommandLine")
+            out = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                capture_output=True, text=True, timeout=timeout)
+            return needle in (out.stdout or "").lower()
+        out = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq direwolf.exe", "/NH"],
+            capture_output=True, text=True, timeout=timeout)
+        return "direwolf.exe" in (out.stdout or "").lower()
+    except Exception as e:
+        _log_modem(m.get("name", "?"), f"probe error (treating as up): {e}")
+        return True
 
 
 def _restart_modem(m):
@@ -526,7 +550,7 @@ def _apply_modem_result(m):
     whether to restart, alert, and/or rebuild the dashboard. Slow actions (launch,
     SMTP, rebuild) run outside the lock. Restart/alert each fire once per outage."""
     name = m["name"]
-    up   = _probe_modem_tcp(m["host"], m["port"])
+    up   = _probe_modem_proc(m)
     now_iso = _ts_now_iso()
     do_restart = do_rebuild = False
     alert = None
