@@ -309,6 +309,7 @@ def _apply_probe_result(reachable):
     callers can detect transitions."""
     fired_outage = False
     fired_recovery = False
+    need_rebuild = False
     duration_s = 0
     with _node_state_lock:
         prev = _node_state["reachable"]
@@ -351,6 +352,16 @@ def _apply_probe_result(reachable):
             if (_node_state["consecutive_failures"] >= threshold
                     and not _node_state["notified_down"]):
                 fired_outage = True
+        # The unreachable banner is baked into the static HTML at build time,
+        # and the log-watcher can't fire during an outage (no new log lines).
+        # Flag a rebuild whenever the reachable state flips so the banner
+        # appears/clears and open browsers auto-reload (they poll
+        # /api/last-refresh). These conditions are each true only on the
+        # transition probe, so this fires once per outage onset/recovery.
+        if reachable and prev is False:
+            need_rebuild = True
+        elif (not reachable) and prev is not False:
+            need_rebuild = True
         _persist_node_state()
 
     # Send notifications outside the lock (SMTP can be slow).
@@ -364,6 +375,12 @@ def _apply_probe_result(reachable):
         with _node_state_lock:
             _node_state["notified_down"] = False
             _persist_node_state()
+
+    # Rebuild the dashboard off-thread so the probe cadence isn't blocked by
+    # the (multi-second) rebuild. _trigger_rebuild advances _last_refresh_ts,
+    # which the browser's poll uses to auto-reload into the new banner state.
+    if need_rebuild:
+        threading.Thread(target=_trigger_rebuild, daemon=True).start()
 
 
 def _probe_thread():
