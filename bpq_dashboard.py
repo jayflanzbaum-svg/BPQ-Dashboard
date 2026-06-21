@@ -1405,6 +1405,55 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
         )
         _kpi_dim_attrs = ' style="opacity:0.55;pointer-events:none"'
 
+    # -- Modem (Direwolf) status from the liveness probe --
+    _modems_state = node_state.get("modems", {}) or {}
+    _modem_vitals = ""
+    _down_modems  = []
+    for _mname, _mst in sorted(_modems_state.items()):
+        _running = _mst.get("running")
+        if _running is True:
+            _modem_vitals += (f'<div class="vitals-item"><span class="lbl">{_mname}</span>'
+                              f'<span class="dot dot-green"></span></div>')
+        elif _running is False:
+            _down_modems.append((_mname, _mst))
+            _modem_vitals += (f'<div class="vitals-item"><span class="lbl">{_mname}</span>'
+                              f'<span class="dot dot-red"></span>'
+                              f'<strong style="color:#A32D2D">down</strong></div>')
+        # _running None (never probed) → omit from vitals
+    _modem_banner = ""
+    if _down_modems:
+        _items = ""
+        for _mname, _mst in _down_modems:
+            try:
+                _sd = datetime.fromisoformat(_mst.get("down_since") or "")
+                _since_txt = f" since {_sd.strftime('%I:%M %p').lstrip('0')}"
+            except Exception:
+                _since_txt = ""
+            if _mst.get("restart_failed"):
+                _detail = "auto-restart failed — check the soundcard / USB connection and relaunch Direwolf"
+            elif _mst.get("restart_attempts"):
+                _detail = f"auto-restarting (attempt {_mst.get('restart_attempts')} of 3)"
+            else:
+                _detail = "not responding"
+            _items += f"<div>{_mname} modem down{_since_txt} — {_detail}.</div>"
+        # Sit flush to the top edge only if the node banner isn't already there.
+        _mtop = "0" if _banner_html else "-24px"
+        _modem_banner = (
+            '<div role="alert" aria-live="polite" '
+            'style="display:flex;align-items:flex-start;gap:14px;padding:12px 16px;'
+            f'background:#FCEBEB;border-bottom:0.5px solid #E24B4A;margin:{_mtop} -20px 18px;">'
+              '<div style="width:22px;height:22px;border-radius:50%;background:#A32D2D;'
+              'color:#fff;font-weight:700;font-family:Inter,sans-serif;display:flex;'
+              'align-items:center;justify-content:center;font-size:14px;line-height:1;'
+              'flex-shrink:0;margin-top:1px">!</div>'
+              '<div style="flex:1">'
+                '<div style="font-size:14px;font-weight:500;color:#501313">'
+                'Modem not responding</div>'
+                f'<div style="font-size:12px;font-weight:400;color:#791F1F;margin-top:3px">{_items}</div>'
+              '</div>'
+            '</div>'
+        )
+
     _lists_pill = (
         f'<span class="lists-pill" title="{_pill_tip}" '
         f'style="display:inline-flex;align-items:center;gap:6px;padding:3px 10px;'
@@ -1536,7 +1585,7 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
             f'<span>{_n_ports} ports</span><span class="caret">▸</span></button>'
             if _ns_ok else
             '<div class="vitals-item"><span class="dot dot-red"></span><span>Node unreachable</span></div>'
-        ) +
+        ) + _modem_vitals +
           '</div>'
           '<div class="action-right">'
             f'<span class="status-chip {_active_class}" title="{_active_tooltip_attr}">'
@@ -1802,6 +1851,7 @@ body.dark #wlc-text,body.dark #em-input{{background:#0f172a;border-color:#334155
 <div class="wrap">
 
 {_banner_html}
+{_modem_banner}
 
 <div class="hdr">
   <div class="hdr-left">
@@ -3132,6 +3182,7 @@ def read_node_state(script_dir: Path) -> dict:
         "last_notify_success":    None,
         "last_notify_error":      None,
         "recent_notify_failures": 0,
+        "modems":                 {},
     }
     p = script_dir / "bpq_node_state.json"
     if not p.exists():

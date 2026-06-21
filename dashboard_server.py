@@ -47,9 +47,17 @@ _node_state = {
     "last_notify_success":    None,
     "last_notify_error":      None,
     "recent_notify_failures": 0,
+    "modems":                 {},    # name -> per-modem state (see _modem_state_default)
 }
 _node_state_lock = threading.Lock()
 _notify_cfg      = {}     # populated at startup from [notifications] in cfg
+
+# ─── Modem (Direwolf) monitoring ──────────────────────────────────────────────
+MODEM_PROBE_TIMEOUT    = 2     # TCP connect timeout, seconds
+MODEM_RESTART_MAX      = 3     # give up + escalate after this many restarts per outage
+MODEM_RESTART_COOLDOWN = 90    # min seconds between restart attempts (≥ one probe cycle)
+MODEM_LOG              = SCRIPT_DIR / "bpq_modem.log"
+_modems = []   # list of {name, host, port, exe, config, autorestart} from [modem:*] cfg
 
 
 def _ts_now_iso():
@@ -391,6 +399,7 @@ def _probe_thread():
             _apply_probe_result(liveness_probe())
         except Exception as e:
             print(f"  Probe thread error: {e}")
+        _probe_all_modems()
         time.sleep(PROBE_INTERVAL)
 
 
@@ -401,6 +410,190 @@ def force_probe():
         _apply_probe_result(liveness_probe())
     except Exception as e:
         print(f"  Force-probe error: {e}")
+    _probe_all_modems()
+
+
+def _load_modem_cfg():
+    """Load [modem:NAME] sections from bpq_dashboard.cfg into _modems."""
+    global _modems
+    _modems = []
+    if not CFG_FILE.exists():
+        return
+    try:
+        cfg = configparser.ConfigParser()
+        cfg.read(CFG_FILE)
+        for sec in cfg.sections():
+            if not sec.lower().startswith("modem:"):
+                continue
+            s = cfg[sec]
+            if not s.getboolean("enabled", fallback=False):
+                continue
+            _modems.append({
+                "name":        sec.split(":", 1)[1].strip() or sec,
+                "host":        s.get("host", fallback="127.0.0.1"),
+                "port":        s.getint("port", fallback=8001),
+                "exe":         s.get("exe", fallback=""),
+                "config":      s.get("config", fallback=""),
+                "autorestart": s.getboolean("autorestart", fallback=False),
+            })
+        if _modems:
+            print(f"  Modem monitoring: {', '.join(m['name'] for m in _modems)}")
+    except Exception as e:
+        print(f"  Could not load modem config: {e}")
+
+
+def _modem_state_default():
+    return {"running": None, "last_up": None, "last_probe": None,
+            "down_since": None, "notified_down": False,
+            "restart_attempts": 0, "last_restart": None, "restart_failed": False}
+
+
+def _log_modem(name, msg):
+    try:
+        with open(MODEM_LOG, "a", encoding="utf-8") as f:
+            f.write(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {name}: {msg}\n")
+    except Exception:
+        pass
+
+
+def _probe_modem_tcp(host, port):
+    """True if a TCP connection to the modem's KISS/AGW port succeeds — i.e.
+    Direwolf is running and serving. A downed/crashed Direwolf closes the port."""
+    import socket
+    try:
+        with socket.create_connection((host, int(port)), timeout=MODEM_PROBE_TIMEOUT):
+            return True
+    except Exception:
+        return False
+
+
+def _restart_modem(m):
+    """Relaunch Direwolf for this modem's config in its own console window.
+    Returns (ok, error_msg). NOTE: we do not kill a pre-existing instance —
+    the observed failure is Direwolf *exiting*, so the port is closed because
+    the process is already gone. If a hung instance ever held the soundcard,
+    the relaunch would fail to open it and exit, which the escalation alert
+    surfaces as 'manual intervention needed'."""
+    exe, config = m.get("exe"), m.get("config")
+    if not exe or not config:
+        return (False, "exe/config not set in cfg")
+    try:
+        subprocess.Popen([exe, "-c", config],
+                         cwd=(os.path.dirname(exe) or None),
+                         creationflags=subprocess.CREATE_NEW_CONSOLE)
+        return (True, "")
+    except Exception as e:
+        return (False, f"{type(e).__name__}: {e}")
+
+
+def _send_modem_alert(name, kind, attempt_no=0):
+    """Email + SMS for modem state changes. Mirrors the BBS outage alerts."""
+    if not _notify_cfg.get("enabled"):
+        return
+    now = _ts_now_pretty()
+    if kind == "restart":
+        subj = f"{name} modem DOWN — auto-restarting"
+        body = (f"The {name} modem (Direwolf) stopped responding and was auto-restarted "
+                f"at {now} (attempt {attempt_no} of {MODEM_RESTART_MAX}). You'll get a "
+                f"follow-up only if it fails to recover.")
+        sms  = f"N4SFL {name} DOWN {now} - auto-restarting"
+    elif kind == "failed":
+        subj = f"{name} modem DOWN — auto-restart FAILED"
+        body = (f"The {name} modem (Direwolf) is still down after {MODEM_RESTART_MAX} "
+                f"restart attempts as of {now}. Manual intervention needed — check the "
+                f"USB soundcard / Digirig connection, then relaunch Direwolf.")
+        sms  = f"N4SFL {name} STILL DOWN after {MODEM_RESTART_MAX} restarts - check soundcard"
+    elif kind == "recovery":
+        subj = f"{name} modem recovered"
+        body = f"The {name} modem (Direwolf) is responding again as of {now}."
+        sms  = f"N4SFL {name} UP {now}"
+    else:  # "down" — autorestart disabled
+        subj = f"{name} modem DOWN"
+        body = f"The {name} modem (Direwolf) stopped responding as of {now}."
+        sms  = f"N4SFL {name} DOWN {now}"
+    for to_addr, b, knd in [(_notify_cfg.get("email_to"), body, "email"),
+                            (_notify_cfg.get("sms_to"),   sms,  "sms")]:
+        if not to_addr:
+            continue
+        ok, err = _send_email(to_addr, subj, b)
+        _record_notify_attempt(ok, err)
+        _log_notification(f"modem alert {kind} ({knd}) to {to_addr}: {'ok' if ok else err}")
+
+
+def _apply_modem_result(m):
+    """State machine for one modem. Probes the port, then under the lock decides
+    whether to restart, alert, and/or rebuild the dashboard. Slow actions (launch,
+    SMTP, rebuild) run outside the lock. Restart/alert each fire once per outage."""
+    name = m["name"]
+    up   = _probe_modem_tcp(m["host"], m["port"])
+    now_iso = _ts_now_iso()
+    do_restart = do_rebuild = False
+    alert = None
+    with _node_state_lock:
+        st   = _node_state.setdefault("modems", {}).setdefault(name, _modem_state_default())
+        prev = st["running"]
+        st["last_probe"] = now_iso
+        if up:
+            st["last_up"]  = now_iso
+            st["running"]  = True
+            if prev is False:
+                _log_modem(name, "down -> up")
+                do_rebuild = True
+                if st["notified_down"]:
+                    alert = "recovery"
+                st.update({"down_since": None, "notified_down": False,
+                           "restart_attempts": 0, "restart_failed": False, "last_restart": None})
+            elif prev is None:
+                _log_modem(name, "startup probe: up")
+        else:
+            st["running"] = False
+            if st["down_since"] is None:
+                st["down_since"] = now_iso
+            if prev is not False:           # first failed probe of an outage
+                _log_modem(name, "up -> down")
+                do_rebuild = True
+            if m.get("autorestart") and not st["restart_failed"]:
+                cooled = True
+                if st["last_restart"]:
+                    try:
+                        cooled = (datetime.now() - datetime.fromisoformat(st["last_restart"])
+                                  ).total_seconds() >= MODEM_RESTART_COOLDOWN
+                    except Exception:
+                        cooled = True
+                if st["restart_attempts"] < MODEM_RESTART_MAX and cooled:
+                    do_restart = True
+                    st["restart_attempts"] += 1
+                    st["last_restart"] = now_iso
+                    if not st["notified_down"]:
+                        st["notified_down"] = True
+                        alert = "restart"
+                        do_rebuild = True
+                elif st["restart_attempts"] >= MODEM_RESTART_MAX:
+                    st["restart_failed"] = True
+                    alert = "failed"
+                    do_rebuild = True
+            elif not st["notified_down"]:    # autorestart off → alert once
+                st["notified_down"] = True
+                alert = "down"
+                do_rebuild = True
+        attempt_no = st["restart_attempts"]
+        _persist_node_state()
+
+    if do_restart:
+        ok, err = _restart_modem(m)
+        _log_modem(name, f"auto-restart attempt {attempt_no} " + ("launched" if ok else f"FAILED: {err}"))
+    if alert:
+        _send_modem_alert(name, alert, attempt_no)
+    if do_rebuild:
+        threading.Thread(target=_trigger_rebuild, daemon=True).start()
+
+
+def _probe_all_modems():
+    for m in _modems:
+        try:
+            _apply_modem_result(m)
+        except Exception as e:
+            print(f"  Modem probe error ({m.get('name')}): {e}")
 
 
 def _log_newest_mtime(log_dir):
@@ -587,6 +780,7 @@ if __name__ == "__main__":
     else:
         # Notification config + last-known node state restored before any thread starts.
         _load_notify_cfg()
+        _load_modem_cfg()
         _load_node_state_at_startup()
 
         if os.path.isdir(LOG_DIR):
