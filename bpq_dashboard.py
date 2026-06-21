@@ -3255,6 +3255,56 @@ def parse_reachability_log(path, min_seconds: int = 180) -> list:
     return sig
 
 
+def parse_modem_log(path) -> list:
+    """Parse bpq_modem.log (written by dashboard_server.py's modem monitor) into
+    per-modem outage records. Unlike the BPQ probe, a TCP port either accepts or
+    refuses — there are no single-probe blips — so every outage is a real Direwolf
+    crash and we keep them all.
+
+    Each record: {"name", "start": datetime, "end": datetime|None, "duration_s",
+                  "restart_attempts": int, "gave_up": bool, "ongoing": bool}.
+    Most-recent first."""
+    line_re = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]\s+(.*?):\s+(.*)$")
+    open_outage, records = {}, []
+    try:
+        if not path.exists():
+            return []
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                m = line_re.match(line.strip())
+                if not m:
+                    continue
+                try:
+                    ts = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")
+                except ValueError:
+                    continue
+                name, msg = m.group(2), m.group(3)
+                if "-> down" in msg or msg.startswith("startup probe: down"):
+                    open_outage.setdefault(name, {"start": ts, "restart_attempts": 0, "gave_up": False})
+                elif "-> up" in msg or msg.startswith("startup probe: up"):
+                    o = open_outage.pop(name, None)
+                    if o:
+                        records.append({"name": name, "start": o["start"], "end": ts,
+                                        "duration_s": int((ts - o["start"]).total_seconds()),
+                                        "restart_attempts": o["restart_attempts"],
+                                        "gave_up": o["gave_up"], "ongoing": False})
+                elif "auto-restart attempt" in msg and name in open_outage:
+                    am = re.search(r"attempt (\d+)", msg)
+                    if am:
+                        open_outage[name]["restart_attempts"] = max(
+                            open_outage[name]["restart_attempts"], int(am.group(1)))
+                elif "gave up" in msg and name in open_outage:
+                    open_outage[name]["gave_up"] = True
+    except Exception:
+        return []
+    for name, o in open_outage.items():
+        records.append({"name": name, "start": o["start"], "end": None, "duration_s": 0,
+                        "restart_attempts": o["restart_attempts"],
+                        "gave_up": o["gave_up"], "ongoing": True})
+    records.sort(key=lambda r: r["start"], reverse=True)
+    return records
+
+
 # ─── HISTORY DATABASE ────────────────────────────────────────────────────────────
 DB_FILE = "bpq_history.db"
 
@@ -3728,6 +3778,41 @@ def main():
                 "body": body})
     if outages:
         print(f"  Reachability log: {len(outages)} significant outage(s) surfaced")
+
+    # Surface modem (Direwolf) crashes / auto-restarts as dated event cards.
+    modem_outages = parse_modem_log(script_dir / "bpq_modem.log")
+    for o in modem_outages:
+        nm      = o["name"]
+        start_d = o["start"].strftime("%Y-%m-%d")
+        start_t = o["start"].strftime("%I:%M %p").lstrip("0")
+        if o["ongoing"]:
+            if o["gave_up"]:
+                title = f"{nm} modem down — auto-restart failed"
+                body  = (f"Direwolf stopped at {start_t} on {start_d}; {o['restart_attempts']} "
+                         f"auto-restart attempt(s) failed. Check the soundcard / USB connection.")
+            else:
+                title = f"{nm} modem down"
+                body  = f"Direwolf stopped responding at {start_t} on {start_d}."
+        else:
+            dur   = _humanize_outage(o["duration_s"])
+            end_d = o["end"].strftime("%Y-%m-%d")
+            end_t = o["end"].strftime("%I:%M %p").lstrip("0")
+            span  = (f"{start_t} to {end_t} on {start_d}" if end_d == start_d
+                     else f"{start_t} on {start_d} to {end_t} on {end_d}")
+            if o["gave_up"]:
+                title = f"{nm} modem outage — down {dur}"
+                body  = (f"Direwolf down {span}. {o['restart_attempts']} auto-restart "
+                         f"attempt(s) failed; recovered after manual intervention.")
+            elif o["restart_attempts"]:
+                title = f"{nm} modem restarted — down {dur}"
+                body  = (f"Direwolf stopped and was auto-restarted "
+                         f"({o['restart_attempts']} attempt(s)); down {span}.")
+            else:
+                title = f"{nm} modem outage — down {dur}"
+                body  = f"Direwolf down {span}."
+        s.alerts.append({"type": "warn", "date": start_d, "title": title, "body": body})
+    if modem_outages:
+        print(f"  Modem log: {len(modem_outages)} modem event(s) surfaced")
 
     print("\nBuilding HTML...")
     # Load manually entered emails from DB

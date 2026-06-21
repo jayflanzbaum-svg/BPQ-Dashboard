@@ -54,6 +54,7 @@ _notify_cfg      = {}     # populated at startup from [notifications] in cfg
 
 # ─── Modem (Direwolf) monitoring ──────────────────────────────────────────────
 MODEM_PROBE_TIMEOUT    = 2     # TCP connect timeout, seconds
+MODEM_FAIL_THRESHOLD   = 2     # consecutive failed probes before a modem is "down"
 MODEM_RESTART_MAX      = 3     # give up + escalate after this many restarts per outage
 MODEM_RESTART_COOLDOWN = 90    # min seconds between restart attempts (≥ one probe cycle)
 MODEM_LOG              = SCRIPT_DIR / "bpq_modem.log"
@@ -444,7 +445,7 @@ def _load_modem_cfg():
 
 def _modem_state_default():
     return {"running": None, "last_up": None, "last_probe": None,
-            "down_since": None, "notified_down": False,
+            "down_since": None, "notified_down": False, "consecutive_failures": 0,
             "restart_attempts": 0, "last_restart": None, "restart_failed": False}
 
 
@@ -534,6 +535,7 @@ def _apply_modem_result(m):
         prev = st["running"]
         st["last_probe"] = now_iso
         if up:
+            st["consecutive_failures"] = 0
             st["last_up"]  = now_iso
             st["running"]  = True
             if prev is False:
@@ -546,36 +548,45 @@ def _apply_modem_result(m):
             elif prev is None:
                 _log_modem(name, "startup probe: up")
         else:
-            st["running"] = False
-            if st["down_since"] is None:
-                st["down_since"] = now_iso
-            if prev is not False:           # first failed probe of an outage
-                _log_modem(name, "up -> down")
-                do_rebuild = True
-            if m.get("autorestart") and not st["restart_failed"]:
-                cooled = True
-                if st["last_restart"]:
-                    try:
-                        cooled = (datetime.now() - datetime.fromisoformat(st["last_restart"])
-                                  ).total_seconds() >= MODEM_RESTART_COOLDOWN
-                    except Exception:
-                        cooled = True
-                if st["restart_attempts"] < MODEM_RESTART_MAX and cooled:
-                    do_restart = True
-                    st["restart_attempts"] += 1
-                    st["last_restart"] = now_iso
-                    if not st["notified_down"]:
-                        st["notified_down"] = True
-                        alert = "restart"
-                        do_rebuild = True
-                elif st["restart_attempts"] >= MODEM_RESTART_MAX:
-                    st["restart_failed"] = True
-                    alert = "failed"
+            st["consecutive_failures"] = st.get("consecutive_failures", 0) + 1
+            # Debounce: a single failed connect (Direwolf momentarily busy, or a
+            # transient loopback hiccup) must not trigger a restart — that could
+            # spawn a duplicate instance fighting over the soundcard/PTT if the
+            # process is actually alive. Only treat the modem as down after
+            # MODEM_FAIL_THRESHOLD consecutive failures, like the BPQ probe.
+            if st["consecutive_failures"] >= MODEM_FAIL_THRESHOLD:
+                if prev is not False:           # first confirmed-down transition
+                    _log_modem(name, "up -> down")
                     do_rebuild = True
-            elif not st["notified_down"]:    # autorestart off → alert once
-                st["notified_down"] = True
-                alert = "down"
-                do_rebuild = True
+                st["running"] = False
+                if st["down_since"] is None:
+                    st["down_since"] = now_iso
+                if m.get("autorestart") and not st["restart_failed"]:
+                    cooled = True
+                    if st["last_restart"]:
+                        try:
+                            cooled = (datetime.now() - datetime.fromisoformat(st["last_restart"])
+                                      ).total_seconds() >= MODEM_RESTART_COOLDOWN
+                        except Exception:
+                            cooled = True
+                    if st["restart_attempts"] < MODEM_RESTART_MAX and cooled:
+                        do_restart = True
+                        st["restart_attempts"] += 1
+                        st["last_restart"] = now_iso
+                        if not st["notified_down"]:
+                            st["notified_down"] = True
+                            alert = "restart"
+                            do_rebuild = True
+                    elif st["restart_attempts"] >= MODEM_RESTART_MAX:
+                        st["restart_failed"] = True
+                        alert = "failed"
+                        do_rebuild = True
+                        _log_modem(name, f"auto-restart gave up after {MODEM_RESTART_MAX} attempts")
+                elif not st["notified_down"]:    # autorestart off → alert once
+                    st["notified_down"] = True
+                    alert = "down"
+                    do_rebuild = True
+            # else: below threshold → transient, leave running state unchanged
         attempt_no = st["restart_attempts"]
         _persist_node_state()
 
