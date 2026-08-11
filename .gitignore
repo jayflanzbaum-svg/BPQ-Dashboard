@@ -26,3 +26,10 @@ __pycache__/
 # Windows
 Thumbs.db
 desktop.ini
+
+# Runtime logs and local tooling
+dashboard_server.log
+bpq_restart.log
+bpq_restart.log.*
+bpq_restart_launcher.log
+.claude/

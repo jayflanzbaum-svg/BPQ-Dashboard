@@ -1,4 +1,4 @@
-# BPQ-Dashboard — Claude Code context
+﻿# BPQ-Dashboard — Claude Code context
 
 ## What this project is
 A Python script that parses BPQ32 packet radio log files and generates a standalone HTML analytics dashboard. It runs on a Windows machine that also runs BPQ32, a packet radio BBS and Winlink gateway node (callsign N4SFL, Delray Beach FL).
@@ -7,7 +7,8 @@ A Python script that parses BPQ32 packet radio log files and generates a standal
 | File | Purpose |
 |---|---|
 | `bpq_dashboard.py` | Main script — all parsing, geo lookup, HTML generation |
-| `dashboard_server.py` | Minimal HTTP server on port 5999 — serves HTML, handles email API |
+| `dashboard_server.py` | Minimal HTTP server on port 5999 — serves HTML, handles email API, monitors BPQ32/Direwolf/VARA, full-stack restart endpoint |
+| `restart_node.ps1` | One-click full BPQ stack restart (kills + relaunches start-bpq-wt.bat), run detached by `/api/restart-node` |
 | `refresh.bat` | Windows one-click runner |
 | `bbs_users.txt` | Manual BBS user list with optional last-connect dates |
 
@@ -33,7 +34,7 @@ The script is one file. Key sections in order:
 When editing this file, be extremely careful that function bodies do not accidentally get placed INSIDE a preceding function after a `return` statement. This has happened repeatedly with:
 - `parse_debug` getting absorbed into `fmt_time_12h`
 - `fetch_bbs_users` getting absorbed into `load_manual_bbs_users` or `load_email_overrides`
-- `pct` getting absorbed into `email_cell` or `recency_cell`
+- `pct` getting absorbed into `email_cell` or `winlink_cell`
 
 After any edit, always verify all top-level functions exist:
 ```python
@@ -43,7 +44,7 @@ ast.parse(src)
 fns = re.findall(r'^def (\w+)', src, re.MULTILINE)
 print(fns)
 ```
-Required top-level functions: `parse_debug`, `parse_cms_access`, `parse_connect_log`, `parse_bbs_log`, `parse_bpq_date`, `load_manual_bbs_users`, `load_email_overrides`, `fetch_bbs_users`, `email_cell`, `recency_cell`, `pct`, `db_open`, `db_load`, `db_save`, `build_html`, `main`
+Required top-level functions: `parse_debug`, `parse_cms_access`, `parse_connect_log`, `parse_bbs_log`, `parse_bpq_date`, `load_manual_bbs_users`, `load_email_overrides`, `fetch_bbs_users`, `email_cell`, `winlink_cell`, `pct`, `db_open`, `db_load`, `db_save`, `build_html`, `main`
 
 ## HTML generation approach
 `build_html()` returns one giant Python f-string containing the complete HTML page including inline CSS and JavaScript. All CSS uses `{{` and `}}` (double-braced) to escape the f-string. All JS uses `{{` and `}}` too. This means f-string expressions like `{variable}` work normally but any literal `{` or `}` in CSS/JS must be doubled.
@@ -93,3 +94,34 @@ You cannot run the full script in Codespaces (no log files, no BPQ32 web interfa
 - Log directory: C:\Users\Jason\AppData\Roaming\BPQ32\Logs
 
 ## 73 de N8FLA
+
+<!-- STATUS-RULE v1 -- seeded by the Obsidian vault refresh (projects/refresh-projects.ps1). Edit the prose freely; keep this marker line so it is not re-appended. -->
+## Project status log (Obsidian sync)
+
+Maintain a file named `STATUS.md` at the repo root. Update it whenever we finish a
+meaningful chunk of work: a feature, a fix, a decision, or the end of a session.
+Keep it SHORT and CURRENT -- overwrite stale lines, trim "Recent work" to the last
+~5 entries. Use exactly this structure and these heading names (Jason's Obsidian
+vault parses them and surfaces them on his project dashboard):
+
+```markdown
+---
+updated: YYYY-MM-DD
+summary: One sentence on what this project is right now.
+---
+
+## Recent work
+- YYYY-MM-DD: one line on what changed
+
+## Open issues
+- [ ] Things that still need doing
+
+## Future ideas
+- [ ] Not-yet-committed ideas
+
+## Decisions & blockers
+- Short note on why things are the way they are, or what is stuck
+```
+
+Use today's real date in ISO format. This file is a hand-off summary for an external
+knowledge vault, not a changelog: keep it current, not append-only.

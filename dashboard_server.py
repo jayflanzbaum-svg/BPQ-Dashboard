@@ -12,6 +12,34 @@ from urllib.parse import urlparse
 from urllib.request import urlopen
 from email.mime.text import MIMEText
 
+# Console prints must never kill the server: depending on how it's launched,
+# stdout may be a cp1252 console that can't encode characters like '→'.
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+# Some launch contexts (e.g. dev tools) set this Windows security variable,
+# which stops cmd.exe from resolving bare exe names from the current
+# directory. start-bpq-wt.bat and the LAUNCH tab bats rely on exactly that
+# (bare `direwolf.exe` / `rigctld` after a cd), so scrub it here — otherwise
+# every child launched by this server silently fails with 'not recognized'.
+os.environ.pop("NoDefaultCurrentDirectoryInExePath", None)
+
+# Same idea for PATH: a dev-tool parent may prepend Unix lookalikes (GNU
+# timeout/find from Git's usr/bin), which hijack cmd builtins the bats rely
+# on (`timeout /t 60` → GNU timeout → "invalid time interval '/t'" → the WX
+# loop spins). Prepend the standard Windows dirs so the real tools always win
+# in every child this server launches.
+_sysroot = os.environ.get("SystemRoot", r"C:\Windows")
+os.environ["PATH"] = ";".join([
+    os.path.join(_sysroot, "System32"),
+    _sysroot,
+    os.path.join(_sysroot, "System32", "Wbem"),
+    os.path.join(_sysroot, "System32", "WindowsPowerShell", "v1.0"),
+]) + ";" + os.environ.get("PATH", "")
+
 SCRIPT_DIR = Path(__file__).parent
 DB_FILE    = SCRIPT_DIR / "bpq_history.db"
 HTML_FILE  = SCRIPT_DIR / "N4SFL_Dashboard.html"
@@ -48,17 +76,26 @@ _node_state = {
     "last_notify_error":      None,
     "recent_notify_failures": 0,
     "modems":                 {},    # name -> per-modem state (see _modem_state_default)
+    "maintenance_until":      None,  # ISO ts — alerts suppressed until then (manual restart)
 }
 _node_state_lock = threading.Lock()
 _notify_cfg      = {}     # populated at startup from [notifications] in cfg
 
-# ─── Modem (Direwolf) monitoring ──────────────────────────────────────────────
+# ─── Modem (Direwolf / VARA) monitoring ───────────────────────────────────────
 MODEM_PROBE_TIMEOUT    = 2     # base seconds for the process-liveness probe
 MODEM_FAIL_THRESHOLD   = 2     # consecutive failed probes before a modem is "down"
 MODEM_RESTART_MAX      = 3     # give up + escalate after this many restarts per outage
 MODEM_RESTART_COOLDOWN = 90    # min seconds between restart attempts (≥ one probe cycle)
 MODEM_LOG              = SCRIPT_DIR / "bpq_modem.log"
-_modems = []   # list of {name, host, port, exe, config, autorestart} from [modem:*] cfg
+_modems = []   # list of {name, type, host, port, exe, config, log, autorestart} from [modem:*] cfg
+
+# ─── Full-stack restart ───────────────────────────────────────────────────────
+# One-click "Restart BPQ Stack": a detached PowerShell script closes the whole
+# BPQ32 stack (console, Mail, Chat, VARA, Direwolf, Hamlib, helper tabs) and
+# relaunches start-bpq-wt.bat in the correct order. Detached so it survives
+# regardless of what happens to this server's console.
+RESTART_SCRIPT        = SCRIPT_DIR / "restart_node.ps1"
+RESTART_MAINTENANCE_S = 300   # suppress outage/modem alerts while the restart settles
 
 
 def _ts_now_iso():
@@ -134,6 +171,19 @@ def get_node_state():
     """Thread-safe snapshot of the current node state."""
     with _node_state_lock:
         return dict(_node_state)
+
+
+def _in_maintenance():
+    """True while a manual full-stack restart is settling. Caller must hold
+    _node_state_lock. Suppresses outage/modem *alerts* (state tracking and the
+    dashboard banner continue) so a deliberate restart doesn't page the operator."""
+    mu = _node_state.get("maintenance_until")
+    if not mu:
+        return False
+    try:
+        return datetime.now() < datetime.fromisoformat(mu)
+    except Exception:
+        return False
 
 
 def liveness_probe():
@@ -359,7 +409,8 @@ def _apply_probe_result(reachable):
                 _log_reachability("startup probe: unreachable")
             threshold = _notify_cfg.get("alert_after_failures", 3)
             if (_node_state["consecutive_failures"] >= threshold
-                    and not _node_state["notified_down"]):
+                    and not _node_state["notified_down"]
+                    and not _in_maintenance()):
                 fired_outage = True
         # The unreachable banner is baked into the static HTML at build time,
         # and the log-watcher can't fire during an outage (no new log lines).
@@ -431,10 +482,13 @@ def _load_modem_cfg():
                 continue
             _modems.append({
                 "name":        sec.split(":", 1)[1].strip() or sec,
+                "type":        s.get("type", fallback="direwolf").strip().lower(),
                 "host":        s.get("host", fallback="127.0.0.1"),
                 "port":        s.getint("port", fallback=8001),
+                "bpq_port":    s.getint("bpq_port", fallback=0) or None,
                 "exe":         s.get("exe", fallback=""),
                 "config":      s.get("config", fallback=""),
+                "log":         s.get("log", fallback=""),
                 "autorestart": s.getboolean("autorestart", fallback=False),
             })
         if _modems:
@@ -446,7 +500,8 @@ def _load_modem_cfg():
 def _modem_state_default():
     return {"running": None, "last_up": None, "last_probe": None,
             "down_since": None, "notified_down": False, "consecutive_failures": 0,
-            "restart_attempts": 0, "last_restart": None, "restart_failed": False}
+            "restart_attempts": 0, "last_restart": None, "restart_failed": False,
+            "type": "direwolf"}
 
 
 def _log_modem(name, msg):
@@ -492,6 +547,57 @@ def _probe_modem_proc(m):
         return True
 
 
+def _probe_vara(m):
+    """True if a VARA TNC (HF or FM) appears healthy.
+
+    Reads the same BPQ32 "VARA Status" driver-window page a sysop would look
+    at (http://127.0.0.1:8010/Node/Port?N — the page behind BPQ32's own
+    per-port status window). VARA fails silently from BPQ32's point of view:
+    when an RDP disconnect yanks the soundcards, VARA.exe keeps running and
+    stays connected to BPQ32, so "Comms State" never changes. BPQ32 does log
+    'MISSING SOUNDCARD' lines into that window's scrolling event feed though.
+    A modem is down when:
+      - BPQ32 itself has lost the VARA TNC link (Comms State isn't
+        "Connected to VARA TNC"), OR
+      - the newest soundcard event is a 'MISSING SOUNDCARD' line with no
+        later CONNECTED session — i.e. nothing has proven the soundcard is
+        back yet.
+    Unlike watching VARA's own log file for a fresh process start, this
+    recovers as soon as a real over-the-air session succeeds, without
+    requiring VARA.exe to restart — a VARA soundcard blip can and does clear
+    itself while the process keeps running.
+    On probe error we return True to avoid false 'down' alarms."""
+    import re
+    name     = m.get("name", "?")
+    bpq_port = m.get("bpq_port")
+    if not bpq_port:
+        _log_modem(name, "vara probe skipped: bpq_port not set in cfg (treating as up)")
+        return True
+    timeout = MODEM_PROBE_TIMEOUT + 8
+    try:
+        url = f"http://127.0.0.1:8010/Node/Port?{bpq_port}"
+        with urlopen(url, timeout=timeout) as r:
+            html = r.read().decode("utf-8", errors="ignore")
+    except Exception as e:
+        _log_modem(name, f"vara probe error (treating as up): {e}")
+        return True
+    if "Connected to VARA TNC" not in html:
+        return False               # BPQ32 itself has lost the link to VARA
+    ta = re.search(r"<textarea[^>]*>(.*?)</textarea>", html, re.S)
+    if not ta:
+        return True                 # nothing to inspect — link alone is a good sign
+    lines = [l.strip() for l in ta.group(1).splitlines() if l.strip()]
+    last_missing = last_connect = -1
+    for i, line in enumerate(lines):
+        if "MISSING SOUNDCARD" in line:
+            last_missing = i
+        elif "CONNECTED" in line.upper():
+            last_connect = i
+    if last_missing == -1:
+        return True                 # never logged a soundcard problem this session
+    return last_connect > last_missing
+
+
 def _restart_modem(m):
     """Relaunch Direwolf for this modem's config in its own console window.
     Returns (ok, error_msg). NOTE: we do not kill a pre-existing instance —
@@ -499,6 +605,8 @@ def _restart_modem(m):
     the process is already gone. If a hung instance ever held the soundcard,
     the relaunch would fail to open it and exit, which the escalation alert
     surfaces as 'manual intervention needed'."""
+    if m.get("type") == "vara":
+        return (False, "VARA is launched by BPQ32 — use Restart BPQ Stack instead")
     exe, config = m.get("exe"), m.get("config")
     if not exe or not config:
         return (False, "exe/config not set in cfg")
@@ -511,30 +619,36 @@ def _restart_modem(m):
         return (False, f"{type(e).__name__}: {e}")
 
 
-def _send_modem_alert(name, kind, attempt_no=0):
+def _send_modem_alert(name, kind, attempt_no=0, mtype="direwolf"):
     """Email + SMS for modem state changes. Mirrors the BBS outage alerts."""
     if not _notify_cfg.get("enabled"):
         return
-    now = _ts_now_pretty()
+    now  = _ts_now_pretty()
+    what = "VARA" if mtype == "vara" else "Direwolf"
     if kind == "restart":
         subj = f"{name} modem DOWN — auto-restarting"
-        body = (f"The {name} modem (Direwolf) stopped responding and was auto-restarted "
+        body = (f"The {name} modem ({what}) stopped responding and was auto-restarted "
                 f"at {now} (attempt {attempt_no} of {MODEM_RESTART_MAX}). You'll get a "
                 f"follow-up only if it fails to recover.")
         sms  = f"N4SFL {name} DOWN {now} - auto-restarting"
     elif kind == "failed":
         subj = f"{name} modem DOWN — auto-restart FAILED"
-        body = (f"The {name} modem (Direwolf) is still down after {MODEM_RESTART_MAX} "
+        body = (f"The {name} modem ({what}) is still down after {MODEM_RESTART_MAX} "
                 f"restart attempts as of {now}. Manual intervention needed — check the "
                 f"USB soundcard / Digirig connection, then relaunch Direwolf.")
         sms  = f"N4SFL {name} STILL DOWN after {MODEM_RESTART_MAX} restarts - check soundcard"
     elif kind == "recovery":
         subj = f"{name} modem recovered"
-        body = f"The {name} modem (Direwolf) is responding again as of {now}."
+        body = f"The {name} modem ({what}) is responding again as of {now}."
         sms  = f"N4SFL {name} UP {now}"
     else:  # "down" — autorestart disabled
         subj = f"{name} modem DOWN"
-        body = f"The {name} modem (Direwolf) stopped responding as of {now}."
+        if mtype == "vara":
+            body = (f"The {name} TNC (VARA) is down as of {now} — soundcard missing or "
+                    f"process not running. Use the dashboard's Restart BPQ Stack button "
+                    f"to recover the full node.")
+        else:
+            body = f"The {name} modem ({what}) stopped responding as of {now}."
         sms  = f"N4SFL {name} DOWN {now}"
     for to_addr, b, knd in [(_notify_cfg.get("email_to"), body, "email"),
                             (_notify_cfg.get("sms_to"),   sms,  "sms")]:
@@ -549,15 +663,18 @@ def _apply_modem_result(m):
     """State machine for one modem. Probes the port, then under the lock decides
     whether to restart, alert, and/or rebuild the dashboard. Slow actions (launch,
     SMTP, rebuild) run outside the lock. Restart/alert each fire once per outage."""
-    name = m["name"]
-    up   = _probe_modem_proc(m)
+    name  = m["name"]
+    mtype = m.get("type", "direwolf")
+    up    = _probe_vara(m) if mtype == "vara" else _probe_modem_proc(m)
     now_iso = _ts_now_iso()
     do_restart = do_rebuild = False
     alert = None
     with _node_state_lock:
         st   = _node_state.setdefault("modems", {}).setdefault(name, _modem_state_default())
         prev = st["running"]
+        st["type"]       = mtype   # persisted so build_html can render type-aware UI
         st["last_probe"] = now_iso
+        maint = _in_maintenance()
         if up:
             st["consecutive_failures"] = 0
             st["last_up"]  = now_iso
@@ -585,7 +702,10 @@ def _apply_modem_result(m):
                 st["running"] = False
                 if st["down_since"] is None:
                     st["down_since"] = now_iso
-                if m.get("autorestart") and not st["restart_failed"]:
+                if maint:
+                    pass   # deliberate full-stack restart in progress — no alerts,
+                           # no auto-restarts; state/banner tracking continues
+                elif m.get("autorestart") and not st["restart_failed"]:
                     cooled = True
                     if st["last_restart"]:
                         try:
@@ -618,7 +738,7 @@ def _apply_modem_result(m):
         ok, err = _restart_modem(m)
         _log_modem(name, f"auto-restart attempt {attempt_no} " + ("launched" if ok else f"FAILED: {err}"))
     if alert:
-        _send_modem_alert(name, alert, attempt_no)
+        _send_modem_alert(name, alert, attempt_no, mtype)
     if do_rebuild:
         threading.Thread(target=_trigger_rebuild, daemon=True).start()
 
@@ -778,6 +898,105 @@ class Handler(BaseHTTPRequestHandler):
                 # Trigger a rebuild in the same process (don't wait for the watcher poll)
                 threading.Thread(target=_trigger_rebuild, daemon=True).start()
                 self._send(200, json.dumps({"ok": True, "msg": "lists invalidated; rebuilding"}).encode())
+            except Exception as e:
+                self._send(500, json.dumps({"error": str(e)}).encode())
+        elif path == "/api/restart-modem":
+            # Manually relaunch Direwolf for a named modem, or for every modem
+            # currently confirmed down. Wired to the alert banner's "Relaunch
+            # Direwolf" button. Clears escalation flags so the auto-monitor
+            # resumes cleanly, then re-probes + rebuilds after Direwolf starts.
+            body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            try:
+                data     = json.loads(body) if body else {}
+                req_name = (data.get("name") or "").strip()
+                targets  = []
+                with _node_state_lock:
+                    states = _node_state.get("modems", {}) or {}
+                    for m in _modems:
+                        nm = m["name"]
+                        if m.get("type", "direwolf") == "vara":
+                            continue   # VARA can't be relaunched standalone — needs the stack
+                        if req_name:
+                            if nm == req_name:
+                                targets.append(m)
+                        elif states.get(nm, {}).get("running") is False:
+                            targets.append(m)
+                if not targets:
+                    self._send(404, json.dumps({"error": "no matching down modem"}).encode()); return
+                results = []
+                for m in targets:
+                    nm = m["name"]
+                    ok, err = _restart_modem(m)
+                    _log_modem(nm, "manual relaunch " + ("launched" if ok else f"FAILED: {err}"))
+                    if ok:
+                        with _node_state_lock:
+                            st = _node_state.setdefault("modems", {}).setdefault(nm, _modem_state_default())
+                            st["restart_failed"]   = False
+                            st["restart_attempts"] = 0
+                            st["last_restart"]     = _ts_now_iso()
+                            _persist_node_state()
+                    results.append({"name": nm, "ok": ok, "error": err})
+                # Give Direwolf a few seconds to bind the soundcard, then re-probe
+                # so the rebuilt dashboard reflects the new state.
+                def _delayed_modem_refresh():
+                    time.sleep(6)
+                    force_probe()
+                    _trigger_rebuild()
+                threading.Thread(target=_delayed_modem_refresh, daemon=True).start()
+                print(f"  Manual modem relaunch: {', '.join(r['name'] for r in results)}")
+                self._send(200, json.dumps({"ok": all(r["ok"] for r in results),
+                                            "results": results}).encode())
+            except Exception as e:
+                self._send(500, json.dumps({"error": str(e)}).encode())
+        elif path == "/api/restart-node":
+            # One-click full-stack restart. Launches restart_node.ps1 DETACHED:
+            # it gracefully closes BPQMail/BPQChat/BPQ32, force-kills VARA,
+            # Direwolf, rigctld and the helper-tab processes (matched by command
+            # line — it can never touch this server's python), then relaunches
+            # start-bpq-wt.bat so everything comes back in the right order.
+            # Alerts are suppressed while the stack settles; a delayed re-probe
+            # + rebuild refreshes the dashboard once things should be back.
+            try:
+                if not RESTART_SCRIPT.exists():
+                    self._send(500, json.dumps(
+                        {"error": f"{RESTART_SCRIPT.name} not found"}).encode())
+                    return
+                with _node_state_lock:
+                    _node_state["maintenance_until"] = (
+                        datetime.now() + timedelta(seconds=RESTART_MAINTENANCE_S)
+                    ).strftime("%Y-%m-%dT%H:%M:%S")
+                    for st in (_node_state.get("modems") or {}).values():
+                        st["restart_failed"]   = False
+                        st["restart_attempts"] = 0
+                    _persist_node_state()
+                # CREATE_NO_WINDOW (not DETACHED_PROCESS): PowerShell is a
+                # console app and dies instantly with no console at all; a
+                # hidden console keeps it alive and independent of this server.
+                # stdout/stderr go to a launcher log so failures are visible.
+                _launcher_log = open(SCRIPT_DIR / "bpq_restart_launcher.log", "a")
+                subprocess.Popen(
+                    ["powershell", "-NoProfile", "-NonInteractive",
+                     "-ExecutionPolicy", "Bypass", "-File", str(RESTART_SCRIPT)],
+                    stdin=subprocess.DEVNULL, stdout=_launcher_log,
+                    stderr=subprocess.STDOUT,
+                    creationflags=(subprocess.CREATE_NO_WINDOW
+                                   | subprocess.CREATE_NEW_PROCESS_GROUP),
+                    close_fds=True)
+                _log_reachability("manual full-stack restart triggered from dashboard")
+                _log_modem("stack", "manual full-stack restart triggered from dashboard")
+                print("  Full-stack restart triggered from dashboard")
+
+                def _post_restart_refresh():
+                    # restart_node.ps1 takes ~135s end to end (Close All + DF
+                    # settle + human-speed pause + relaunch + verify); re-probe
+                    # after it should be done, then again in case something
+                    # was slow.
+                    for delay in (150, 90):
+                        time.sleep(delay)
+                        force_probe()
+                        _trigger_rebuild()
+                threading.Thread(target=_post_restart_refresh, daemon=True).start()
+                self._send(200, json.dumps({"ok": True, "msg": "restart launched"}).encode())
             except Exception as e:
                 self._send(500, json.dumps({"error": str(e)}).encode())
         elif path == "/api/rebuild":

@@ -467,6 +467,8 @@ def parse_cms_access(files, s: Stats):
                     base = strip_ssid(current_call)
                     if base in s.gateway_users:
                         s.gateway_users[base]["modes"].add(mode)
+                        if freq_hz > 0:
+                            s.gateway_users[base].setdefault("freqs", set()).add(freq_hz)
 
             gm = GRID_RE.search(line)
             if gm and current_call:
@@ -550,7 +552,7 @@ def parse_bbs_log(files, s: Stats):
     radio_re    = re.compile(r"^(\d{6})\s+\S+\s+>(\w[\w-]*)\s+RADIO\s+([\d.]+)")
     ok_re       = re.compile(r"\*\*\* Connected to|}\s+Connected to")
     fail_re     = re.compile(r"VARA\} Failure|Failure with|Can't Connect|Error - Port|Channel is busy")
-    call_in_re  = re.compile(r"\|(\w[\w-]*)\s+Incoming Connect from (\w[\w-]+)")
+    call_in_re  = re.compile(r"\|(\w[\w-]*)\s+Incoming Connect from (\w[\w-]+)(?:.*?\bFreq (\d+))?")
 
     def freq_to_mode(freq_mhz: float) -> str:
         if 1.8 <= freq_mhz <= 30.0:
@@ -645,6 +647,12 @@ def parse_bbs_log(files, s: Stats):
                 inbound_b2      = False
                 inbound_msgs_rx = 0
                 inbound_msgs_tx = 0
+                # Capture the RF frequency BPQ logs for this inbound connect
+                # (Hz). NETROM node connects have no Freq field → group(3) None.
+                if ic.group(3):
+                    entry = s.bbs_callers.setdefault(
+                        last_incoming, {"connects": 0, "modes": set(), "grid": ""})
+                    entry.setdefault("freqs", set()).add(int(ic.group(3)))
 
             # B2 forwarding protocol detection on inbound sessions.
             # Two protocol variants we count for message-type breakdown:
@@ -807,6 +815,47 @@ def mode_tags(modes: set) -> str:
         cls = mp.get(m, "tw")
         parts.append(f"<span class='tag {cls}'>{m}</span>")
     return " ".join(parts)
+
+
+# Amateur band edges (MHz) — used to label a connect frequency with its band.
+_BANDS = [
+    (1.8, 2.0, "160m"), (3.5, 4.0, "80m"), (5.3, 5.5, "60m"), (7.0, 7.3, "40m"),
+    (10.1, 10.15, "30m"), (14.0, 14.35, "20m"), (18.06, 18.17, "17m"),
+    (21.0, 21.45, "15m"), (24.89, 24.99, "12m"), (28.0, 29.7, "10m"),
+    (50.0, 54.0, "6m"), (144.0, 148.0, "2m"), (222.0, 225.0, "1.25m"),
+    (420.0, 450.0, "70cm"),
+]
+
+def freq_to_band(mhz: float) -> str:
+    for lo, hi, name in _BANDS:
+        if lo <= mhz <= hi:
+            return name
+    return f"{mhz:.0f} MHz"
+
+def band_tags(freqs) -> str:
+    """Render a set of connect frequencies (Hz ints) as band tags, with the
+    exact MHz value(s) shown on hover. Returns '—' when no frequency is known
+    (e.g. NETROM node connects, which carry no RF frequency)."""
+    if not freqs:
+        return "—"
+    band_freqs = {}   # band label → set of MHz floats
+    for hz in freqs:
+        if not hz:
+            continue
+        mhz = hz / 1_000_000
+        band_freqs.setdefault(freq_to_band(mhz), set()).add(round(mhz, 4))
+    if not band_freqs:
+        return "—"
+    parts = []
+    for band in sorted(band_freqs, key=lambda b: min(band_freqs[b])):
+        tip = ", ".join(f"{f:.4f} MHz" for f in sorted(band_freqs[band]))
+        parts.append(f"<span class='tag tband' title='{tip}'>{band}</span>")
+    return " ".join(parts)
+
+def freqs_sort_val(freqs) -> int:
+    """Lowest frequency (Hz) in the set, for numeric column sorting; 0 if none."""
+    real = [hz for hz in freqs if hz]
+    return min(real) if real else 0
 
 def fmt_date(d6: str) -> str:
     """Convert 6-digit YYMMDD to 'Mar 31' style label."""
@@ -1026,6 +1075,8 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
                 pass
         modes_h      = mode_tags(cv.get("modes", set()))
         mode_sort_val = " ".join(sorted(cv.get("modes", set())))
+        bands_h      = band_tags(cv.get("freqs", set()))
+        band_sort_val = freqs_sort_val(cv.get("freqs", set()))
         msgs_d       = s.inbound_b2_msgs.get(base, {})
         msgs_str     = f"{msgs_d.get('received',0)} rcvd / {msgs_d.get('sent',0)} sent" if is_partner and msgs_d else "—"
         connects_val = cv["connects"] if cv["connects"] > 0 else "—"
@@ -1046,6 +1097,7 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
             f"<td style='color:#8b949e;font-size:.8em' data-v='{loc.lower()}'>{loc}</td>"
             f"<td style='color:#8b949e;font-size:.8em' data-v='{dist_sort}'>{dist_h}</td>"
             f"<td data-v='{mode_sort_val}'>{modes_h}</td>"
+            f"<td data-v='{band_sort_val}'>{bands_h}</td>"
             f"<td style='text-align:center' data-v='{last_active}'>{last_active_h}</td>"
             f"<td style='text-align:center' data-v='{connects_sort}'>{connects_val}</td>"
             f"<td style='font-size:.8em' data-v='{msgs_str}'>{msgs_str}</td>"
@@ -1069,6 +1121,8 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
             cls = _gw_mode_cls.get(m, "tw")
             mode_parts.append(f"<span class='tag {cls}'>{m}</span>")
         mode_h = " ".join(mode_parts) if mode_parts else "—"
+        bands_h = band_tags(gv.get("freqs", set()))
+        band_sort_val = freqs_sort_val(gv.get("freqs", set()))
         gc    = geo.get(call)
         loc   = (gc.get("location","") or grid) if gc else grid
         # Distance for sorting (numeric miles, or 99999 if unknown)
@@ -1103,6 +1157,7 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
             f"<td style='color:#8b949e;font-size:.8em' data-v='{loc_sort}'>{loc}</td>"
             f"<td style='color:#8b949e;font-size:.8em' data-v='{dist_sort}'>{dist_h}</td>"
             f"<td data-v='{mode_sort}'>{mode_h}</td>"
+            f"<td data-v='{band_sort_val}'>{bands_h}</td>"
             f"<td data-v='{cli_sort}'>{cli_h}</td>"
             f"<td style='text-align:center' data-v='{sessions}'>{sessions}</td>"
             f"<td style='text-align:center' data-v='{msgs_count}'>{msgs_count if msgs_count else '—'}</td>"
@@ -1371,17 +1426,13 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
         else:
             _sub_line = "Node has not responded since dashboard started."
             _footer_text = "Reconnecting automatically every 60 sec"
-        # Banner extends edge-to-edge by negating the .wrap container padding.
-        # If you change .wrap padding (currently 24px 20px — see CSS), update
-        # the negative margin below to match or the banner will be inset.
+        # Contained alert card — sits inline between the KPI row and the map,
+        # alongside the modem alert (see _modem_banner below).
         _banner_html = (
             '<div role="alert" aria-live="polite" '
             'style="display:flex;align-items:flex-start;gap:14px;padding:12px 16px;'
-            'background:#FCEBEB;border-bottom:0.5px solid #E24B4A;'
-            # CSS comment lives inside the style attribute so it survives in the
-            # generated HTML where another developer is most likely to find it.
-            'margin:-24px -20px 18px '
-            '/* negative margins match .wrap padding: 24px 20px — keep in sync if wrap padding changes */;">'
+            'background:#FCEBEB;border:1px solid #E24B4A;border-left:4px solid #A32D2D;'
+            'border-radius:10px;margin:0 0 16px;">'
               '<div style="width:22px;height:22px;border-radius:50%;background:#A32D2D;'
               'color:#fff;font-weight:700;font-family:Inter,sans-serif;display:flex;'
               'align-items:center;justify-content:center;font-size:14px;line-height:1;'
@@ -1392,10 +1443,16 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
                 f'<div style="font-size:12px;font-weight:400;color:#791F1F;margin-top:3px">'
                 f'{_sub_line}</div>'
               '</div>'
+              '<div style="display:flex;gap:8px;flex-shrink:0">'
               '<button onclick="bannerRetry()" '
               'style="background:#fff;border:0.5px solid #A32D2D;color:#A32D2D;'
               'border-radius:6px;padding:5px 12px;font-size:11px;font-weight:500;'
-              'font-family:inherit;cursor:pointer;flex-shrink:0">Retry</button>'
+              'font-family:inherit;cursor:pointer;white-space:nowrap">Retry</button>'
+              '<button onclick="restartNode(this)" '
+              'style="background:#fff;border:0.5px solid #A32D2D;color:#A32D2D;'
+              'border-radius:6px;padding:5px 12px;font-size:11px;font-weight:500;'
+              'font-family:inherit;cursor:pointer;white-space:nowrap">Restart BPQ Stack</button>'
+              '</div>'
             '</div>'
         )
         _stale_footer = (
@@ -1423,25 +1480,41 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
     _modem_banner = ""
     if _down_modems:
         _items = ""
+        _any_direwolf_down = False
         for _mname, _mst in _down_modems:
             try:
                 _sd = datetime.fromisoformat(_mst.get("down_since") or "")
                 _since_txt = f" since {_sd.strftime('%I:%M %p').lstrip('0')}"
             except Exception:
                 _since_txt = ""
-            if _mst.get("restart_failed"):
+            _mtype = _mst.get("type") or "direwolf"
+            if _mtype == "vara":
+                _detail = ("soundcard missing or TNC not running — "
+                           "needs a full BPQ stack restart")
+            elif _mst.get("restart_failed"):
                 _detail = "auto-restart failed — check the soundcard / USB connection and relaunch Direwolf"
             elif _mst.get("restart_attempts"):
                 _detail = f"auto-restarting (attempt {_mst.get('restart_attempts')} of 3)"
             else:
                 _detail = "not responding"
+            if _mtype != "vara":
+                _any_direwolf_down = True
             _items += f"<div>{_mname} modem down{_since_txt} — {_detail}.</div>"
-        # Sit flush to the top edge only if the node banner isn't already there.
-        _mtop = "0" if _banner_html else "-24px"
+        _mbtn_style = ('background:#fff;border:0.5px solid #A32D2D;color:#A32D2D;'
+                       'border-radius:6px;padding:5px 12px;font-size:11px;font-weight:500;'
+                       'font-family:inherit;cursor:pointer;white-space:nowrap')
+        _mbtns = ""
+        if _any_direwolf_down:
+            _mbtns += (f'<button onclick="restartModem()" style="{_mbtn_style}">'
+                       'Relaunch Direwolf</button>')
+        _mbtns += (f'<button onclick="restartNode(this)" style="{_mbtn_style}">'
+                   'Restart BPQ Stack</button>')
+        # Contained alert card — sits inline between the KPI row and the map.
         _modem_banner = (
             '<div role="alert" aria-live="polite" '
             'style="display:flex;align-items:flex-start;gap:14px;padding:12px 16px;'
-            f'background:#FCEBEB;border-bottom:0.5px solid #E24B4A;margin:{_mtop} -20px 18px;">'
+            'background:#FCEBEB;border:1px solid #E24B4A;border-left:4px solid #A32D2D;'
+            'border-radius:10px;margin:0 0 16px;">'
               '<div style="width:22px;height:22px;border-radius:50%;background:#A32D2D;'
               'color:#fff;font-weight:700;font-family:Inter,sans-serif;display:flex;'
               'align-items:center;justify-content:center;font-size:14px;line-height:1;'
@@ -1451,6 +1524,8 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
                 'Modem not responding</div>'
                 f'<div style="font-size:12px;font-weight:400;color:#791F1F;margin-top:3px">{_items}</div>'
               '</div>'
+              '<div style="display:flex;gap:8px;flex-shrink:0;align-self:center">'
+              f'{_mbtns}</div>'
             '</div>'
         )
 
@@ -1683,11 +1758,13 @@ body.dark tr:hover td{{background:#0f172a}}
 .tn{{background:#dbeafe;color:#1e40af;border:1px solid #bfdbfe}}
 .tw{{background:#f3e8ff;color:#6b21a8;border:1px solid #e9d5ff}}
 .ta{{background:#fef9c3;color:#854d0e;border:1px solid #fef08a}}
+.tband{{background:#e2e8f0;color:#334155;border:1px solid #cbd5e1}}
 body.dark .tv{{background:rgba(34,197,94,.15);color:#4ade80;border-color:rgba(34,197,94,.3)}}
 body.dark .tv2{{background:rgba(249,115,22,.15);color:#fb923c;border-color:rgba(249,115,22,.3)}}
 body.dark .tn{{background:rgba(59,130,246,.15);color:#60a5fa;border-color:rgba(59,130,246,.3)}}
 body.dark .tw{{background:rgba(139,92,246,.15);color:#a78bfa;border-color:rgba(139,92,246,.3)}}
 body.dark .ta{{background:rgba(234,179,8,.15);color:#facc15;border-color:rgba(234,179,8,.3)}}
+body.dark .tband{{background:rgba(148,163,184,.15);color:#cbd5e1;border-color:rgba(148,163,184,.3)}}
 
 /* ── callsign badge ── */
 .cs{{display:inline-block;font-family:'JetBrains Mono',monospace;font-size:.75rem;font-weight:600;background:rgba(13,148,136,.1);color:#0d9488;border:1px solid rgba(13,148,136,.2);padding:2px 8px;border-radius:6px}}
@@ -1850,9 +1927,6 @@ body.dark #wlc-text,body.dark #em-input{{background:#0f172a;border-color:#334155
 <body>
 <div class="wrap">
 
-{_banner_html}
-{_modem_banner}
-
 <div class="hdr">
   <div class="hdr-left">
     <div class="hdr-icon">📡</div>
@@ -1912,7 +1986,10 @@ body.dark #wlc-text,body.dark #em-input{{background:#0f172a;border-color:#334155
   </div>
 </div>
 
+{_banner_html}
 {_stale_footer}
+
+{_modem_banner}
 
 <div class="map-wrap">
   <div class="map-tb">
@@ -1988,9 +2065,10 @@ body.dark #wlc-text,body.dark #em-input{{background:#0f172a;border-color:#334155
       <th class="sort" data-col="2" onclick="sortBbs(this)">Location</th>
       <th class="sort" data-col="3" onclick="sortBbs(this)">Distance</th>
       <th class="sort" data-col="4" onclick="sortBbs(this)">Mode</th>
-      <th class="sort" data-col="5" onclick="sortBbs(this)">Last Active</th>
-      <th class="sort" data-col="6" onclick="sortBbs(this)">Connects</th>
-      <th class="sort" data-col="7" onclick="sortBbs(this)">Messages</th>
+      <th class="sort" data-col="5" onclick="sortBbs(this)">Bands</th>
+      <th class="sort" data-col="6" onclick="sortBbs(this)">Last Active</th>
+      <th class="sort" data-col="7" onclick="sortBbs(this)">Connects</th>
+      <th class="sort" data-col="8" onclick="sortBbs(this)">Messages</th>
       <th>Email</th>
       <th>Status</th>
     </tr>
@@ -2007,10 +2085,11 @@ body.dark #wlc-text,body.dark #em-input{{background:#0f172a;border-color:#334155
       <th class="sort" data-col="1" onclick="sortGw(this)">Location</th>
       <th class="sort" data-col="2" onclick="sortGw(this)">Distance</th>
       <th class="sort" data-col="3" onclick="sortGw(this)">Mode</th>
-      <th class="sort" data-col="4" onclick="sortGw(this)">Client</th>
-      <th class="sort" data-col="5" onclick="sortGw(this)">Sessions</th>
-      <th class="sort" data-col="6" onclick="sortGw(this)">Messages</th>
-      <th class="sort" data-col="7" onclick="sortGw(this)">Data</th>
+      <th class="sort" data-col="4" onclick="sortGw(this)">Bands</th>
+      <th class="sort" data-col="5" onclick="sortGw(this)">Client</th>
+      <th class="sort" data-col="6" onclick="sortGw(this)">Sessions</th>
+      <th class="sort" data-col="7" onclick="sortGw(this)">Messages</th>
+      <th class="sort" data-col="8" onclick="sortGw(this)">Data</th>
       <th>Winlink</th>
       <th>Welcome</th>
     </tr>
@@ -2177,7 +2256,7 @@ function sortGw(th){{
   th.classList.add(_gwSortAsc?'asc':'desc');
   const tbody=document.getElementById('gw-tbody');
   const rows=Array.from(tbody.querySelectorAll('tr'));
-  const num=col===2||col===5||col===7;
+  const num=col===2||col===6||col===8;
   rows.sort((a,b)=>{{
     const av=a.cells[col]?.dataset?.v??a.cells[col]?.textContent??'';
     const bv=b.cells[col]?.dataset?.v??b.cells[col]?.textContent??'';
@@ -2196,7 +2275,7 @@ function sortBbs(th){{
   th.classList.add(_bbsSortAsc?'asc':'desc');
   const tbody=document.getElementById('bbs-tbody');
   const rows=Array.from(tbody.querySelectorAll('tr'));
-  const num=col===3||col===6;  // Distance and Connects numeric; Last Active sorts as ISO text
+  const num=col===3||col===5||col===7;  // Distance, Bands (min freq) and Connects numeric; Last Active sorts as ISO text
   rows.sort((a,b)=>{{
     const av=a.cells[col]?.dataset?.v??a.cells[col]?.textContent??'';
     const bv=b.cells[col]?.dataset?.v??b.cells[col]?.textContent??'';
@@ -2265,6 +2344,12 @@ function renderEvents(from, to, showAll) {{
     if(showAll) return true;
     if(!e.date) return true;   // undated events always show (forwarding failures etc)
     return e.date>=from && e.date<=to;
+  }}).sort((a,b)=>{{
+    // most recent first; undated events sink to the bottom
+    if(!a.date && !b.date) return 0;
+    if(!a.date) return 1;
+    if(!b.date) return -1;
+    return b.date.localeCompare(a.date);
   }});
   if(evs.length===0){{
     c.innerHTML="<div class='ev ev-ok'><div class='ev-t'>&#10003; No events in this date range</div></div>";
@@ -2453,6 +2538,47 @@ async function bannerRetry(){{
     if(r.ok){{ location.reload(); return; }}
   }}catch(e){{}}
   if(btn){{ btn.disabled = false; btn.textContent = 'Retry'; }}
+}}
+
+// Relaunches any currently-down Direwolf modem(s). The server launches
+// Direwolf, waits a few seconds for it to come up, re-probes, and rebuilds
+// the dashboard — so we reload after a short delay to show fresh state.
+async function restartModem(){{
+  const btn = event && event.currentTarget;
+  if(btn){{ btn.disabled = true; btn.textContent = 'Relaunching...'; }}
+  try{{
+    const r = await fetch('/api/restart-modem', {{
+      method:'POST', headers:{{'Content-Type':'application/json'}}, body:'{{}}'
+    }});
+    if(r.ok){{
+      if(btn){{ btn.textContent = 'Launched — checking...'; }}
+      setTimeout(()=>location.reload(), 8000);
+      return;
+    }}
+  }}catch(e){{}}
+  if(btn){{ btn.disabled = false; btn.textContent = 'Relaunch Direwolf'; }}
+}}
+
+// One-click full-stack restart. The server runs restart_node.ps1 detached:
+// it closes BPQ32/BPQMail/BPQChat, kills VARA, Direwolf, Hamlib and the
+// helper tabs, then relaunches start-bpq-wt.bat. Takes ~1 minute end to end;
+// the server re-probes and rebuilds afterwards, and the page's last-refresh
+// poll picks up the new state (plus a belt-and-braces reload here).
+async function restartNode(btn){{
+  if(!confirm('Restart the full BPQ stack?\\n\\nThis closes BPQ32, BPQMail/Chat, ' +
+              'VARA, Direwolf, Hamlib and the helper tabs, then relaunches ' +
+              'everything in order via start-bpq-wt.bat.\\n\\nExpect about a ' +
+              'minute of downtime.')) return;
+  if(btn){{ btn.disabled = true; btn.textContent = 'Restarting stack...'; }}
+  try{{
+    const r = await fetch('/api/restart-node', {{method:'POST'}});
+    if(r.ok){{
+      if(btn){{ btn.textContent = 'Restarting — back in ~1 min'; }}
+      setTimeout(()=>location.reload(), 90000);
+      return;
+    }}
+  }}catch(e){{}}
+  if(btn){{ btn.disabled = false; btn.textContent = 'Restart BPQ Stack'; }}
 }}
 
 // ── Header split button: fast rebuild vs slow re-fetch ───────────────────────
@@ -3316,14 +3442,14 @@ def db_open(script_dir: Path):
         CREATE TABLE IF NOT EXISTS bbs_callers(
             call TEXT PRIMARY KEY, connects INTEGER DEFAULT 0,
             is_partner INTEGER DEFAULT 0, modes TEXT DEFAULT '', grid TEXT DEFAULT '',
-            first_seen TEXT DEFAULT '', last_seen TEXT DEFAULT '');
+            first_seen TEXT DEFAULT '', last_seen TEXT DEFAULT '', freqs TEXT DEFAULT '');
         CREATE TABLE IF NOT EXISTS bbs_msgs(
             call TEXT PRIMARY KEY, received INTEGER DEFAULT 0, sent INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS gateway_users(
             call TEXT PRIMARY KEY, sessions INTEGER DEFAULT 0,
             bytes_sent INTEGER DEFAULT 0, bytes_rcvd INTEGER DEFAULT 0,
             msgs INTEGER DEFAULT 0, grid TEXT DEFAULT '',
-            client TEXT DEFAULT '', modes TEXT DEFAULT '');
+            client TEXT DEFAULT '', modes TEXT DEFAULT '', freqs TEXT DEFAULT '');
         CREATE TABLE IF NOT EXISTS station_dates(
             call TEXT, iso TEXT, PRIMARY KEY(call,iso));
         CREATE TABLE IF NOT EXISTS gateway_dates(
@@ -3341,9 +3467,12 @@ def db_open(script_dir: Path):
             msg_t INTEGER DEFAULT 0);
     """)
     # Migrate existing DB: add columns if they didn't exist yet
-    for col, defval in [("first_seen", "''"), ("last_seen", "''")]:
+    for table, col, defval in [("bbs_callers", "first_seen", "''"),
+                               ("bbs_callers", "last_seen", "''"),
+                               ("bbs_callers", "freqs", "''"),
+                               ("gateway_users", "freqs", "''")]:
         try:
-            conn.execute(f"ALTER TABLE bbs_callers ADD COLUMN {col} TEXT DEFAULT {defval}")
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} TEXT DEFAULT {defval}")
         except Exception:
             pass  # column already exists
     conn.commit()
@@ -3355,16 +3484,19 @@ def db_load(conn, s: Stats):
     c = conn.cursor()
     for row in c.execute("SELECT * FROM bbs_callers"):
         call = row["call"]
+        db_freqs = {int(x) for x in (row["freqs"] or "").split(",") if x}
         if call not in s.bbs_callers:
             s.bbs_callers[call] = {
                 "connects": row["connects"], "grid": row["grid"] or "",
-                "modes": set((row["modes"] or "").split(",")) - {""}
+                "modes": set((row["modes"] or "").split(",")) - {""},
+                "freqs": db_freqs
             }
         else:
             e = s.bbs_callers[call]
             e["connects"] = max(e["connects"], row["connects"])
             e["modes"].update((row["modes"] or "").split(",")); e["modes"].discard("")
             if not e.get("grid") and row["grid"]: e["grid"] = row["grid"]
+            e.setdefault("freqs", set()).update(db_freqs)
         if row["is_partner"]: s.inbound_b2_calls.add(call)
 
     for row in c.execute("SELECT * FROM bbs_msgs"):
@@ -3377,12 +3509,14 @@ def db_load(conn, s: Stats):
 
     for row in c.execute("SELECT * FROM gateway_users"):
         call = row["call"]
+        db_freqs = {int(x) for x in (row["freqs"] or "").split(",") if x}
         if call not in s.gateway_users:
             s.gateway_users[call] = {
                 "sessions": row["sessions"], "bytes_sent": row["bytes_sent"],
                 "bytes_rcvd": row["bytes_rcvd"], "msgs": row["msgs"],
                 "grid": row["grid"] or "", "client": row["client"] or "",
-                "dates": [], "modes": set((row["modes"] or "").split(",")) - {""}
+                "dates": [], "modes": set((row["modes"] or "").split(",")) - {""},
+                "freqs": db_freqs
             }
         else:
             gv = s.gateway_users[call]
@@ -3393,6 +3527,7 @@ def db_load(conn, s: Stats):
             if not gv.get("grid")   and row["grid"]:   gv["grid"]   = row["grid"]
             if not gv.get("client") and row["client"]: gv["client"] = row["client"]
             gv["modes"].update((row["modes"] or "").split(",")); gv["modes"].discard("")
+            gv.setdefault("freqs", set()).update(db_freqs)
 
     for row in c.execute("SELECT * FROM gateway_dates"):
         call = row["call"]
@@ -3452,17 +3587,19 @@ def db_save(conn, s: Stats):
         modes_str = ",".join(cv.get("modes", set()))
         dates     = sorted(s.station_dates.get(call, set()))
         last_seen = dates[-1] if dates else today
-        c.execute("""INSERT INTO bbs_callers(call,connects,is_partner,modes,grid,first_seen,last_seen)
-                     VALUES(?,?,?,?,?,?,?)
+        freqs_str = ",".join(str(f) for f in sorted(cv.get("freqs", set())) if f)
+        c.execute("""INSERT INTO bbs_callers(call,connects,is_partner,modes,grid,first_seen,last_seen,freqs)
+                     VALUES(?,?,?,?,?,?,?,?)
                      ON CONFLICT(call) DO UPDATE SET
                        connects=MAX(connects,excluded.connects),
                        is_partner=excluded.is_partner,
                        modes=CASE WHEN excluded.modes!='' THEN excluded.modes ELSE modes END,
                        grid=CASE WHEN excluded.grid!='' THEN excluded.grid ELSE grid END,
                        first_seen=CASE WHEN first_seen='' THEN excluded.first_seen ELSE first_seen END,
-                       last_seen=MAX(last_seen,excluded.last_seen)""",
+                       last_seen=MAX(last_seen,excluded.last_seen),
+                       freqs=CASE WHEN excluded.freqs!='' THEN excluded.freqs ELSE freqs END""",
                   (call, cv["connects"], is_p, modes_str, cv.get("grid",""),
-                   today, last_seen))
+                   today, last_seen, freqs_str))
 
     for call, md in s.inbound_b2_msgs.items():
         c.execute("""INSERT INTO bbs_msgs(call,received,sent) VALUES(?,?,?)
@@ -3472,8 +3609,9 @@ def db_save(conn, s: Stats):
                   (call, md.get("received",0), md.get("sent",0)))
 
     for call, gv in s.gateway_users.items():
-        c.execute("""INSERT INTO gateway_users(call,sessions,bytes_sent,bytes_rcvd,msgs,grid,client,modes)
-                     VALUES(?,?,?,?,?,?,?,?)
+        gw_freqs_str = ",".join(str(f) for f in sorted(gv.get("freqs", set())) if f)
+        c.execute("""INSERT INTO gateway_users(call,sessions,bytes_sent,bytes_rcvd,msgs,grid,client,modes,freqs)
+                     VALUES(?,?,?,?,?,?,?,?,?)
                      ON CONFLICT(call) DO UPDATE SET
                        sessions=MAX(sessions,excluded.sessions),
                        bytes_sent=MAX(bytes_sent,excluded.bytes_sent),
@@ -3481,10 +3619,11 @@ def db_save(conn, s: Stats):
                        msgs=MAX(msgs,excluded.msgs),
                        grid=CASE WHEN excluded.grid!='' THEN excluded.grid ELSE grid END,
                        client=CASE WHEN excluded.client!='' THEN excluded.client ELSE client END,
-                       modes=CASE WHEN excluded.modes!='' THEN excluded.modes ELSE modes END""",
+                       modes=CASE WHEN excluded.modes!='' THEN excluded.modes ELSE modes END,
+                       freqs=CASE WHEN excluded.freqs!='' THEN excluded.freqs ELSE freqs END""",
                   (call, gv["sessions"], gv["bytes_sent"], gv["bytes_rcvd"],
                    gv.get("msgs",0), gv.get("grid",""), gv.get("client",""),
-                   ",".join(gv.get("modes",set()))))
+                   ",".join(gv.get("modes",set())), gw_freqs_str))
 
     for call, gv in s.gateway_users.items():
         for iso in gv.get("dates", []):
@@ -3783,16 +3922,17 @@ def main():
     modem_outages = parse_modem_log(script_dir / "bpq_modem.log")
     for o in modem_outages:
         nm      = o["name"]
+        what    = "VARA" if "vara" in nm.lower() else "Direwolf"
         start_d = o["start"].strftime("%Y-%m-%d")
         start_t = o["start"].strftime("%I:%M %p").lstrip("0")
         if o["ongoing"]:
             if o["gave_up"]:
                 title = f"{nm} modem down — auto-restart failed"
-                body  = (f"Direwolf stopped at {start_t} on {start_d}; {o['restart_attempts']} "
+                body  = (f"{what} stopped at {start_t} on {start_d}; {o['restart_attempts']} "
                          f"auto-restart attempt(s) failed. Check the soundcard / USB connection.")
             else:
                 title = f"{nm} modem down"
-                body  = f"Direwolf stopped responding at {start_t} on {start_d}."
+                body  = f"{what} stopped responding at {start_t} on {start_d}."
         else:
             dur   = _humanize_outage(o["duration_s"])
             end_d = o["end"].strftime("%Y-%m-%d")
@@ -3801,15 +3941,15 @@ def main():
                      else f"{start_t} on {start_d} to {end_t} on {end_d}")
             if o["gave_up"]:
                 title = f"{nm} modem outage — down {dur}"
-                body  = (f"Direwolf down {span}. {o['restart_attempts']} auto-restart "
+                body  = (f"{what} down {span}. {o['restart_attempts']} auto-restart "
                          f"attempt(s) failed; recovered after manual intervention.")
             elif o["restart_attempts"]:
                 title = f"{nm} modem restarted — down {dur}"
-                body  = (f"Direwolf stopped and was auto-restarted "
+                body  = (f"{what} stopped and was auto-restarted "
                          f"({o['restart_attempts']} attempt(s)); down {span}.")
             else:
                 title = f"{nm} modem outage — down {dur}"
-                body  = f"Direwolf down {span}."
+                body  = f"{what} down {span}."
         s.alerts.append({"type": "warn", "date": start_d, "title": title, "body": body})
     if modem_outages:
         print(f"  Modem log: {len(modem_outages)} modem event(s) surfaced")
