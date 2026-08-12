@@ -45,6 +45,9 @@ DB_FILE    = SCRIPT_DIR / "bpq_history.db"
 HTML_FILE  = SCRIPT_DIR / "N4SFL_Dashboard.html"
 PORT       = 5999
 
+# ─── Winlink welcome-message template ─────────────────────────────────────────
+WELCOME_TEMPLATE_FILE = SCRIPT_DIR / "welcome_template.txt"
+
 # ─── Log watching ─────────────────────────────────────────────────────────────
 LOG_DIR          = r"C:\Users\Jason\AppData\Roaming\BPQ32\Logs"
 LOG_PATTERNS     = ["log_*_BBS.txt", "CMSAccess_*.log", "ConnectLog_*.log", "log_*_DEBUG.txt"]
@@ -77,6 +80,7 @@ _node_state = {
     "recent_notify_failures": 0,
     "modems":                 {},    # name -> per-modem state (see _modem_state_default)
     "maintenance_until":      None,  # ISO ts — alerts suppressed until then (manual restart)
+    "alerts_paused_until":    None,  # ISO ts — alerts suppressed until then (operator pause)
 }
 _node_state_lock = threading.Lock()
 _notify_cfg      = {}     # populated at startup from [notifications] in cfg
@@ -96,6 +100,13 @@ _modems = []   # list of {name, type, host, port, exe, config, log, autorestart}
 # regardless of what happens to this server's console.
 RESTART_SCRIPT        = SCRIPT_DIR / "restart_node.ps1"
 RESTART_MAINTENANCE_S = 300   # suppress outage/modem alerts while the restart settles
+
+# ─── Alert pause (operator-initiated) ─────────────────────────────────────────
+# "Pause Alerts" button on the dashboard: lets the operator silence email/SMS
+# outage and modem alerts before deliberately powering the station off, without
+# turning off monitoring itself. Auto-expires so a forgotten pause can't
+# silence alerts forever.
+ALERTS_PAUSE_HOURS = 24
 
 
 def _ts_now_iso():
@@ -182,6 +193,20 @@ def _in_maintenance():
         return False
     try:
         return datetime.now() < datetime.fromisoformat(mu)
+    except Exception:
+        return False
+
+
+def _alerts_paused():
+    """True while the operator has manually paused alerts (e.g. before
+    powering the station off on purpose). Caller must hold _node_state_lock.
+    Auto-expires after ALERTS_PAUSE_HOURS so a forgotten pause can't silence
+    alerts forever."""
+    au = _node_state.get("alerts_paused_until")
+    if not au:
+        return False
+    try:
+        return datetime.now() < datetime.fromisoformat(au)
     except Exception:
         return False
 
@@ -410,7 +435,8 @@ def _apply_probe_result(reachable):
             threshold = _notify_cfg.get("alert_after_failures", 3)
             if (_node_state["consecutive_failures"] >= threshold
                     and not _node_state["notified_down"]
-                    and not _in_maintenance()):
+                    and not _in_maintenance()
+                    and not _alerts_paused()):
                 fired_outage = True
         # The unreachable banner is baked into the static HTML at build time,
         # and the log-watcher can't fire during an outage (no new log lines).
@@ -619,44 +645,63 @@ def _restart_modem(m):
         return (False, f"{type(e).__name__}: {e}")
 
 
-def _send_modem_alert(name, kind, attempt_no=0, mtype="direwolf"):
-    """Email + SMS for modem state changes. Mirrors the BBS outage alerts."""
-    if not _notify_cfg.get("enabled"):
-        return
+def _modem_alert_text(name, kind, attempt_no, mtype):
+    """(headline, email_paragraph, sms_word) for one modem's state change.
+    Shared by the single- and combined-alert paths so wording is identical
+    either way — see _send_modem_alerts_batch."""
     now  = _ts_now_pretty()
     what = "VARA" if mtype == "vara" else "Direwolf"
     if kind == "restart":
-        subj = f"{name} modem DOWN — auto-restarting"
-        body = (f"The {name} modem ({what}) stopped responding and was auto-restarted "
-                f"at {now} (attempt {attempt_no} of {MODEM_RESTART_MAX}). You'll get a "
-                f"follow-up only if it fails to recover.")
-        sms  = f"N4SFL {name} DOWN {now} - auto-restarting"
+        headline = f"{name} DOWN — auto-restarting"
+        email = (f"{name} ({what}) stopped responding and was auto-restarted "
+                 f"at {now} (attempt {attempt_no} of {MODEM_RESTART_MAX}).")
+        sms   = f"{name} DOWN-restarting"
     elif kind == "failed":
-        subj = f"{name} modem DOWN — auto-restart FAILED"
-        body = (f"The {name} modem ({what}) is still down after {MODEM_RESTART_MAX} "
-                f"restart attempts as of {now}. Manual intervention needed — check the "
-                f"USB soundcard / Digirig connection, then relaunch Direwolf.")
-        sms  = f"N4SFL {name} STILL DOWN after {MODEM_RESTART_MAX} restarts - check soundcard"
+        headline = f"{name} DOWN — auto-restart FAILED"
+        email = (f"{name} ({what}) is still down after {MODEM_RESTART_MAX} restart "
+                 f"attempts as of {now}. Manual intervention needed — check the "
+                 f"USB soundcard / Digirig connection, then relaunch Direwolf.")
+        sms   = f"{name} STILL DOWN"
     elif kind == "recovery":
-        subj = f"{name} modem recovered"
-        body = f"The {name} modem ({what}) is responding again as of {now}."
-        sms  = f"N4SFL {name} UP {now}"
+        headline = f"{name} recovered"
+        email = f"{name} ({what}) is responding again as of {now}."
+        sms   = f"{name} UP"
     else:  # "down" — autorestart disabled
-        subj = f"{name} modem DOWN"
+        headline = f"{name} DOWN"
         if mtype == "vara":
-            body = (f"The {name} TNC (VARA) is down as of {now} — soundcard missing or "
-                    f"process not running. Use the dashboard's Restart BPQ Stack button "
-                    f"to recover the full node.")
+            email = (f"{name} TNC (VARA) is down as of {now} — soundcard missing or "
+                     f"process not running. Use the dashboard's Restart BPQ Stack "
+                     f"button to recover the full node.")
         else:
-            body = f"The {name} modem ({what}) stopped responding as of {now}."
-        sms  = f"N4SFL {name} DOWN {now}"
-    for to_addr, b, knd in [(_notify_cfg.get("email_to"), body, "email"),
-                            (_notify_cfg.get("sms_to"),   sms,  "sms")]:
+            email = f"{name} ({what}) stopped responding as of {now}."
+        sms = f"{name} DOWN"
+    return headline, email, sms
+
+
+def _send_modem_alerts_batch(events):
+    """Email + SMS for every modem state change from ONE probe cycle, combined
+    into a single message instead of one per modem. Several modems often flip
+    together (shared soundcard, RDP disconnect, full-stack restart) and Jason
+    asked not to get paged once per modem for what is really one incident.
+    `events` is a list of (name, kind, attempt_no, mtype) tuples."""
+    if not _notify_cfg.get("enabled") or not events:
+        return
+    headlines, email_lines, sms_words = [], [], []
+    for name, kind, attempt_no, mtype in events:
+        headline, email, sms = _modem_alert_text(name, kind, attempt_no, mtype)
+        headlines.append(headline)
+        email_lines.append(f"- {email}")
+        sms_words.append(sms)
+    subj = headlines[0] if len(events) == 1 else f"{len(events)} modems: " + "; ".join(headlines)
+    email_body = "\n".join(email_lines)
+    sms_body   = "N4SFL " + "; ".join(sms_words)
+    for to_addr, body, knd in [(_notify_cfg.get("email_to"), email_body, "email"),
+                               (_notify_cfg.get("sms_to"),   sms_body,   "sms")]:
         if not to_addr:
             continue
-        ok, err = _send_email(to_addr, subj, b)
+        ok, err = _send_email(to_addr, subj, body)
         _record_notify_attempt(ok, err)
-        _log_notification(f"modem alert {kind} ({knd}) to {to_addr}: {'ok' if ok else err}")
+        _log_notification(f"modem alert batch ({knd}) to {to_addr}: {'ok' if ok else err} — {subj}")
 
 
 def _apply_modem_result(m):
@@ -674,7 +719,7 @@ def _apply_modem_result(m):
         prev = st["running"]
         st["type"]       = mtype   # persisted so build_html can render type-aware UI
         st["last_probe"] = now_iso
-        maint = _in_maintenance()
+        maint = _in_maintenance() or _alerts_paused()
         if up:
             st["consecutive_failures"] = 0
             st["last_up"]  = now_iso
@@ -703,8 +748,9 @@ def _apply_modem_result(m):
                 if st["down_since"] is None:
                     st["down_since"] = now_iso
                 if maint:
-                    pass   # deliberate full-stack restart in progress — no alerts,
-                           # no auto-restarts; state/banner tracking continues
+                    pass   # deliberate full-stack restart settling, or operator has
+                           # paused alerts — no alerts, no auto-restarts; state/banner
+                           # tracking continues
                 elif m.get("autorestart") and not st["restart_failed"]:
                     cooled = True
                     if st["last_restart"]:
@@ -737,18 +783,24 @@ def _apply_modem_result(m):
     if do_restart:
         ok, err = _restart_modem(m)
         _log_modem(name, f"auto-restart attempt {attempt_no} " + ("launched" if ok else f"FAILED: {err}"))
-    if alert:
-        _send_modem_alert(name, alert, attempt_no, mtype)
     if do_rebuild:
         threading.Thread(target=_trigger_rebuild, daemon=True).start()
+    return (name, alert, attempt_no, mtype) if alert else None
 
 
 def _probe_all_modems():
+    """Probe every modem, then send at most ONE combined alert for whatever
+    fired this pass — see _send_modem_alerts_batch."""
+    events = []
     for m in _modems:
         try:
-            _apply_modem_result(m)
+            ev = _apply_modem_result(m)
+            if ev:
+                events.append(ev)
         except Exception as e:
             print(f"  Modem probe error ({m.get('name')}): {e}")
+    if events:
+        _send_modem_alerts_batch(events)
 
 
 def _log_newest_mtime(log_dir):
@@ -837,6 +889,27 @@ def db_delete_email(call):
     conn.execute("DELETE FROM emails WHERE call=?", (call.upper().strip(),))
     conn.commit(); conn.close()
 
+
+def _read_welcome_template():
+    """The saved Winlink welcome-message template (plain text, {{CALL}}
+    placeholder for the recipient's callsign). Returns '' if never saved —
+    the dashboard's JS falls back to its own built-in default in that case."""
+    try:
+        return WELCOME_TEMPLATE_FILE.read_text(encoding="utf-8")
+    except Exception:
+        return ""
+
+
+def _write_welcome_template(text):
+    """Persist the Winlink welcome-message template verbatim. Returns
+    (ok, error_msg)."""
+    try:
+        WELCOME_TEMPLATE_FILE.write_text(text, encoding="utf-8")
+    except Exception as e:
+        return (False, f"couldn't write {WELCOME_TEMPLATE_FILE.name}: {e}")
+    return (True, "")
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args): pass
 
@@ -866,6 +939,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, json.dumps({"ts": _last_refresh_ts}).encode())
         elif path == "/api/status":
             self._send(200, json.dumps({"ok": True, "port": PORT}).encode())
+        elif path == "/api/welcome-template":
+            self._send(200, json.dumps({"text": _read_welcome_template()}).encode())
         else:
             self._send(404, b'{"error":"not found"}')
 
@@ -999,6 +1074,34 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, json.dumps({"ok": True, "msg": "restart launched"}).encode())
             except Exception as e:
                 self._send(500, json.dumps({"error": str(e)}).encode())
+        elif path == "/api/pause-alerts":
+            # Operator-initiated pause — e.g. before deliberately powering the
+            # station off. Suppresses outage/recovery/modem email+SMS alerts
+            # and modem auto-restart (see _alerts_paused) without touching
+            # monitoring itself. Auto-expires after ALERTS_PAUSE_HOURS.
+            try:
+                with _node_state_lock:
+                    until = (datetime.now() + timedelta(hours=ALERTS_PAUSE_HOURS)
+                              ).strftime("%Y-%m-%dT%H:%M:%S")
+                    _node_state["alerts_paused_until"] = until
+                    _persist_node_state()
+                _log_notification(f"alerts paused by operator until {until}")
+                print(f"  Alerts paused until {until}")
+                threading.Thread(target=_trigger_rebuild, daemon=True).start()
+                self._send(200, json.dumps({"ok": True, "paused_until": until}).encode())
+            except Exception as e:
+                self._send(500, json.dumps({"error": str(e)}).encode())
+        elif path == "/api/resume-alerts":
+            try:
+                with _node_state_lock:
+                    _node_state["alerts_paused_until"] = None
+                    _persist_node_state()
+                _log_notification("alerts resumed by operator")
+                print("  Alerts resumed")
+                threading.Thread(target=_trigger_rebuild, daemon=True).start()
+                self._send(200, json.dumps({"ok": True}).encode())
+            except Exception as e:
+                self._send(500, json.dumps({"error": str(e)}).encode())
         elif path == "/api/rebuild":
             # Synchronous rebuild — runs bpq_dashboard.py and returns when complete.
             # Wired to the split button's "Refresh" action so the user always
@@ -1009,6 +1112,24 @@ class Handler(BaseHTTPRequestHandler):
                 force_probe()
                 _trigger_rebuild()
                 self._send(200, json.dumps({"ok": True, "msg": "rebuild complete"}).encode())
+            except Exception as e:
+                self._send(500, json.dumps({"error": str(e)}).encode())
+        elif path == "/api/welcome-template":
+            # Save the Winlink welcome-message template shown when opening
+            # the "Welcome" modal for a guest/gateway user. Whatever's in
+            # the textarea at Save time becomes the new default for next time.
+            body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            try:
+                data = json.loads(body) if body else {}
+                text = data.get("text", "")
+                if not text.strip():
+                    self._send(400, json.dumps({"error": "text required"}).encode()); return
+                ok, err = _write_welcome_template(text)
+                if ok:
+                    print(f"  Welcome template updated ({len(text)} chars)")
+                    self._send(200, json.dumps({"ok": True}).encode())
+                else:
+                    self._send(500, json.dumps({"error": err}).encode())
             except Exception as e:
                 self._send(500, json.dumps({"error": str(e)}).encode())
         else:

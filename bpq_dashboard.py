@@ -1195,12 +1195,25 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
             "body":  body
         })
     # Crashes — skip the very first (normal startup)
+    # 'dt' is always "{iso} at {H:MM AM/PM} (local)" (built above, or loaded
+    # verbatim from the crashes table for older entries whose log rotated
+    # away) — parse it back into a sortable 'ts' so crash cards interleave
+    # correctly with modem/outage cards instead of tying on date alone.
+    _crash_dt_re = re.compile(r"^(\d{4}-\d{2}-\d{2}) at (\d{1,2}:\d{2} [AP]M) \(local\)$")
     for cd in s.crash_dates:
         if cd.get("startup"):
             continue
+        ts = ""
+        m = _crash_dt_re.match(cd.get("dt",""))
+        if m:
+            try:
+                ts = datetime.strptime(f"{m.group(1)} {m.group(2)}", "%Y-%m-%d %I:%M %p").strftime("%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                pass
         events_list.append({
             "type": "crash",
             "date": cd["iso"],
+            "ts": ts,
             "title": f"Crash / restart — {cd['dt']}",
             "body": "BPQ32 terminated unexpectedly and auto-restarted. Check for mail loss around this time. MiniDump file present in log directory."
         })
@@ -1228,9 +1241,10 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
     for a in s.alerts:
         if isinstance(a, dict):
             events_list.append({"type": a.get("type","warn"), "date": a.get("date",""),
+                                "ts": a.get("ts",""),
                                 "title": a.get("title",""), "body": a.get("body","")})
         else:
-            events_list.append({"type":"warn","date":"","title":a,"body":""})
+            events_list.append({"type":"warn","date":"","ts":"","title":a,"body":""})
     for i in s.infos:
         if isinstance(i, dict):
             events_list.append({"type": i.get("type","ok"), "date": i.get("date",""),
@@ -1391,6 +1405,40 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
             f'border:1px solid rgba(239,68,68,.35);font-size:.75rem;'
             f'font-weight:600;font-family:Inter,sans-serif">'
             f'⚠ Notifications failing</span>'
+        )
+
+    # -- Alert-pause toggle: lets the operator silence email/SMS outage and
+    # modem alerts before deliberately powering the station off, without
+    # disabling monitoring. Set/cleared by dashboard_server.py's
+    # /api/pause-alerts and /api/resume-alerts; auto-expires server-side.
+    _alerts_paused_until = node_state.get("alerts_paused_until")
+    _alerts_paused_dt    = None
+    if _alerts_paused_until:
+        try:
+            _apu = datetime.fromisoformat(_alerts_paused_until)
+            if _apu > datetime.now():
+                _alerts_paused_dt = _apu
+        except Exception:
+            pass
+    if _alerts_paused_dt:
+        _apu_rem_s = (_alerts_paused_dt - datetime.now()).total_seconds()
+        if _apu_rem_s < 3600:
+            _apu_rem_txt = f"{max(1, int(_apu_rem_s // 60))} min"
+        else:
+            _apu_rem_txt = f"{int(_apu_rem_s // 3600)} hr"
+        _apu_until_txt = _alerts_paused_dt.strftime("%I:%M %p").lstrip("0")
+        _alerts_pause_chip = (
+            f'<button class="ports-chip" onclick="resumeAlerts(this)" '
+            f'title="Auto-resumes at {_apu_until_txt} if not resumed sooner" '
+            f'style="background:rgba(245,158,11,.12);color:#f59e0b;'
+            f'border-color:rgba(245,158,11,.35)">'
+            f'🔕 Alerts paused ({_apu_rem_txt} left) · Resume</button>'
+        )
+    else:
+        _alerts_pause_chip = (
+            '<button class="ports-chip" onclick="pauseAlerts(this)" '
+            'title="Silence email/SMS alerts, e.g. before powering the station off">'
+            '🔕 Pause Alerts</button>'
         )
 
     # -- Reachability state for unreachable banner (Fix 2) --
@@ -1667,6 +1715,7 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
             f'<span class="dot dot-{_active_dot}"></span>{_active_label}</span>'
             f'{_lists_pill}'
             f'{_notify_health_chip}'
+            f'{_alerts_pause_chip}'
           '</div>'
         '</div>'
         f'<div class="ports-expanded" id="ports-expanded">'
@@ -2123,11 +2172,12 @@ body.dark #wlc-text,body.dark #em-input{{background:#0f172a;border-color:#334155
 <div id="wlc-modal" style="display:none;position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,.5);z-index:9999;align-items:center;justify-content:center">
   <div style="background:#fff;border-radius:14px;padding:28px 32px;min-width:440px;max-width:600px;box-shadow:0 20px 60px rgba(0,0,0,.3)">
     <div style="font-weight:700;font-size:1rem;margin-bottom:4px">Welcome message — <span id="wlc-call" style="color:#8b5cf6;font-family:'JetBrains Mono',monospace"></span></div>
-    <div style="font-size:.8rem;color:#64748b;margin-bottom:12px">Edit and copy to send via Winlink</div>
+    <div style="font-size:.8rem;color:#64748b;margin-bottom:12px">Edit and copy to send via Winlink. Use <code>{{{{CALL}}}}</code> anywhere you want the recipient's callsign inserted.</div>
     <textarea id="wlc-text" rows="20" style="width:100%;padding:12px 14px;border:1.5px solid #e2e8f0;border-radius:8px;font-size:.85rem;font-family:'JetBrains Mono',monospace;outline:none;box-sizing:border-box;margin-bottom:10px;resize:vertical;line-height:1.5" onfocus="this.style.borderColor='#8b5cf6'" onblur="this.style.borderColor='#e2e8f0'"></textarea>
     <div id="wlc-status" style="font-size:.8rem;min-height:1.2em;margin-bottom:14px;color:#22c55e"></div>
-    <div style="display:flex;gap:10px;justify-content:flex-end">
+    <div style="display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap">
       <button onclick="closeWelcome()" style="padding:8px 18px;border:1px solid #e2e8f0;border-radius:8px;background:#fff;cursor:pointer;font-size:.9rem">Cancel</button>
+      <button onclick="saveAsTemplate()" style="padding:8px 22px;border:1px solid #8b5cf6;border-radius:8px;background:#fff;color:#8b5cf6;cursor:pointer;font-size:.9rem;font-weight:600">Save as template</button>
       <button onclick="sendViaWinlink()" style="padding:8px 22px;border:none;border-radius:8px;background:#8b5cf6;color:#fff;cursor:pointer;font-size:.9rem;font-weight:600">Send via Winlink</button>
       <button onclick="copyWelcome()" style="padding:8px 22px;border:none;border-radius:8px;background:#6366f1;color:#fff;cursor:pointer;font-size:.9rem;font-weight:600">Copy to clipboard</button>
       <button onclick="markWelcomed()" style="padding:8px 22px;border:none;border-radius:8px;background:#22c55e;color:#fff;cursor:pointer;font-size:.9rem;font-weight:600">Mark as sent</button>
@@ -2345,11 +2395,15 @@ function renderEvents(from, to, showAll) {{
     if(!e.date) return true;   // undated events always show (forwarding failures etc)
     return e.date>=from && e.date<=to;
   }}).sort((a,b)=>{{
-    // most recent first; undated events sink to the bottom
+    // most recent first; undated events sink to the bottom. Same-day events
+    // tie on 'date' alone (it's day-only) so break ties with the full
+    // timestamp when both sides have one, else preserve original order.
     if(!a.date && !b.date) return 0;
     if(!a.date) return 1;
     if(!b.date) return -1;
-    return b.date.localeCompare(a.date);
+    if(a.date !== b.date) return b.date.localeCompare(a.date);
+    if(a.ts && b.ts) return b.ts.localeCompare(a.ts);
+    return 0;
   }});
   if(evs.length===0){{
     c.innerHTML="<div class='ev ev-ok'><div class='ev-t'>&#10003; No events in this date range</div></div>";
@@ -2581,6 +2635,27 @@ async function restartNode(btn){{
   if(btn){{ btn.disabled = false; btn.textContent = 'Restart BPQ Stack'; }}
 }}
 
+// Pause/resume email+SMS alerts (outage + modem), e.g. before deliberately
+// powering the station off. Monitoring itself keeps running — only the
+// alert-sending is suppressed server-side, with a safety auto-expiry.
+async function pauseAlerts(btn){{
+  if(btn){{ btn.disabled = true; }}
+  try{{
+    const r = await fetch('/api/pause-alerts', {{method:'POST'}});
+    if(r.ok){{ location.reload(); return; }}
+  }}catch(e){{}}
+  if(btn){{ btn.disabled = false; }}
+}}
+
+async function resumeAlerts(btn){{
+  if(btn){{ btn.disabled = true; }}
+  try{{
+    const r = await fetch('/api/resume-alerts', {{method:'POST'}});
+    if(r.ok){{ location.reload(); return; }}
+  }}catch(e){{}}
+  if(btn){{ btn.disabled = false; }}
+}}
+
 // ── Header split button: fast rebuild vs slow re-fetch ───────────────────────
 async function splitDoFast(){{
   // Fast path: POST /api/rebuild (server runs bpq_dashboard.py against the
@@ -2724,36 +2799,77 @@ document.addEventListener('keydown', e => {{
 // ── Welcome message modal ────────────────────────────────────────────────────
 let _wlcCall = '';
 
+// Built-in default, used until Jason saves his own template (or if the
+// dashboard server is unreachable when the saved one would otherwise load).
+const DEFAULT_WELCOME_TEMPLATE =
+  'Hi {{{{CALL}}}},\\n\\n' +
+  'Thanks for connecting through the N4SFL gateway — glad to have you on the system. ' +
+  'Whether you\\'re into HF, VHF, or just exploring what packet and Winlink can do, I think you\\'ll find some useful tools here.\\n\\n' +
+  'I wanted to let you know there\\'s also a local BBS available (N4SFL-1) that you can access over RF, with a few apps designed to work well over radio and low-speed links:\\n\\n' +
+  '  \\u2022 OPENAI — ask anything, get AI-generated answers\\n' +
+  '  \\u2022 SPOTS — live band/mode/location spot counts (PSKReporter feed)\\n' +
+  '  \\u2022 WX — on-demand weather report & GRIB by zip code\\n' +
+  '  \\u2022 Daily WX bulletin — a regional wind/rain GRIB pack + 48hr forecast, generated automatically 3x/day and posted to the BBS file area\\n\\n' +
+  'These can be useful for general ops, and especially in situations where internet access is limited.\\n\\n' +
+  'Quick access to the BBS:\\n' +
+  '  \\u2022 VHF Packet: 145.030 MHz (1200 baud)\\n' +
+  '  \\u2022 HF VARA (recommended): 7.1032 USB (BW500) or 14.1065 USB\\n\\n' +
+  'Once connected:\\n' +
+  'Type: BBS\\n' +
+  'Then: HELP\\n\\n' +
+  'No need to reply — just wanted to make sure you knew it was available.\\n\\n' +
+  '73,\\nJason N4SFL';
+
+let WELCOME_TEMPLATE = DEFAULT_WELCOME_TEMPLATE;
+
+async function loadWelcomeTemplate() {{
+  try {{
+    const r = await fetch(API + '/api/welcome-template');
+    if(r.ok) {{
+      const d = await r.json();
+      if(d.text && d.text.trim()) WELCOME_TEMPLATE = d.text;
+    }}
+  }} catch(e) {{ /* dashboard server not running — keep built-in default */ }}
+}}
+loadWelcomeTemplate();
+
 function buildWelcomeMsg(call) {{
-  const q = GW_QRZ[call] || {{}};
-  const name = q.name || '';
-  const loc  = q.location || '';
-  let personal = '';
-  if (name && loc) {{
-    personal = 'I see you\\'re ' + name + ' out of ' + loc + ' — great to have a fellow ham in the area connecting through the gateway. Whether you\\'re into HF, VHF, or just exploring what packet and Winlink can do, I think you\\'ll find some useful tools here.';
-  }} else if (loc) {{
-    personal = 'I see you\\'re based in ' + loc + ' — great to have you connecting through the gateway. Whether you\\'re into HF, VHF, or just exploring what packet and Winlink can do, I think you\\'ll find some useful tools here.';
-  }} else if (name) {{
-    personal = 'Great to have you connecting through the gateway, ' + name + '. Whether you\\'re into HF, VHF, or just exploring what packet and Winlink can do, I think you\\'ll find some useful tools here.';
-  }} else {{
-    personal = 'Great to have you on the system. Whether you\\'re into HF, VHF, or just exploring what packet and Winlink can do, I think you\\'ll find some useful tools here.';
+  return WELCOME_TEMPLATE.split('{{{{CALL}}}}').join(call);
+}}
+
+async function saveAsTemplate() {{
+  const ta   = document.getElementById('wlc-text');
+  const stat = document.getElementById('wlc-status');
+  if(!ta) return;
+  // The textarea currently shows the call already substituted in (that's
+  // what openWelcome() puts there) — put the {{CALL}} placeholder back in
+  // its place so the saved template still personalizes for future
+  // recipients instead of hardcoding whoever this modal happened to be
+  // open for.
+  const text = _wlcCall ? ta.value.split(_wlcCall).join('{{{{CALL}}}}') : ta.value;
+  stat.textContent = 'Saving template…';
+  stat.style.color = '#94a3b8';
+  try {{
+    const r = await fetch(API + '/api/welcome-template', {{
+      method: 'POST',
+      headers: {{'Content-Type': 'application/json'}},
+      body: JSON.stringify({{text}})
+    }});
+    if(r.ok) {{
+      WELCOME_TEMPLATE = text;
+      ta.value = buildWelcomeMsg(_wlcCall);
+      stat.textContent = '✓ Saved as the default template for future messages';
+      stat.style.color = '#22c55e';
+    }} else {{
+      let msg = '';
+      try {{ msg = (await r.json()).error || ''; }} catch(e) {{}}
+      stat.textContent = '✗ Save failed' + (msg ? ': ' + msg : '');
+      stat.style.color = '#ef4444';
+    }}
+  }} catch(e) {{
+    stat.textContent = '✗ Cannot reach server (http://127.0.0.1:5999) — open via refresh.bat';
+    stat.style.color = '#ef4444';
   }}
-  return 'Hi ' + call + ',\\n\\n' +
-    'Thanks for connecting through the N4SFL gateway — glad to have you on the system. ' + personal + '\\n\\n' +
-    'I wanted to let you know there\\'s also a local BBS available (N4SFL-1) that you can access over RF. It offers a few tools designed to work well over radio and low-speed links:\\n\\n' +
-    '  \\u2022 Daily GRIB-based weather summaries\\n' +
-    '  \\u2022 48-hour text forecasts (no graphics required)\\n' +
-    '  \\u2022 LIVE HF spot summaries (15-minute snapshots)\\n' +
-    '  \\u2022 Simple AI query tool for quick info\\n\\n' +
-    'These can be useful for general ops, and especially in situations where internet access is limited.\\n\\n' +
-    'Quick access to the BBS:\\n' +
-    '  \\u2022 VHF Packet: 145.030 MHz (1200 baud)\\n' +
-    '  \\u2022 HF VARA (recommended): 7.1032 USB (BW500) or 14.1065 USB\\n\\n' +
-    'Once connected:\\n' +
-    'Type: BBS\\n' +
-    'Then: HELP\\n\\n' +
-    'No need to reply — just wanted to make sure you knew it was available.\\n\\n' +
-    '73,\\nJason N4SFL';
 }}
 
 const _svgCheck = `<svg xmlns='http://www.w3.org/2000/svg' width='15' height='15' viewBox='0 0 24 24' fill='none' stroke='#22c55e' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'><polyline points='20 6 9 17 4 12'/></svg>`;
@@ -3309,6 +3425,7 @@ def read_node_state(script_dir: Path) -> dict:
         "last_notify_error":      None,
         "recent_notify_failures": 0,
         "modems":                 {},
+        "alerts_paused_until":    None,
     }
     p = script_dir / "bpq_node_state.json"
     if not p.exists():
@@ -3898,9 +4015,10 @@ def main():
     for o in outages:
         start_d = o["start"].strftime("%Y-%m-%d")
         start_t = o["start"].strftime("%I:%M %p").lstrip("0")
+        start_ts = o["start"].strftime("%Y-%m-%d %H:%M:%S")
         if o["ongoing"]:
             s.alerts.append({
-                "type": "warn", "date": start_d,
+                "type": "warn", "date": start_d, "ts": start_ts,
                 "title": "BBS outage in progress",
                 "body": f"Node went unreachable at {start_t} on {start_d} and has not recovered."})
         else:
@@ -3912,7 +4030,7 @@ def main():
             else:
                 body = f"Node unreachable from {start_t} on {start_d} to {end_t} on {end_d}."
             s.alerts.append({
-                "type": "warn", "date": start_d,
+                "type": "warn", "date": start_d, "ts": start_ts,
                 "title": f"BBS outage — unreachable for {dur}",
                 "body": body})
     if outages:
@@ -3950,7 +4068,8 @@ def main():
             else:
                 title = f"{nm} modem outage — down {dur}"
                 body  = f"{what} down {span}."
-        s.alerts.append({"type": "warn", "date": start_d, "title": title, "body": body})
+        start_ts = o["start"].strftime("%Y-%m-%d %H:%M:%S")
+        s.alerts.append({"type": "warn", "date": start_d, "ts": start_ts, "title": title, "body": body})
     if modem_outages:
         print(f"  Modem log: {len(modem_outages)} modem event(s) surfaced")
 

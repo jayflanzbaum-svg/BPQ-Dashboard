@@ -1,5 +1,6 @@
 # Credentials and local config
 bpq_dashboard.cfg
+welcome_template.txt
 qrz_cache.json
 bpq_lists_cache.json
 bpq_lists_fetch.log
