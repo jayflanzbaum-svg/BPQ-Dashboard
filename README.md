@@ -46,6 +46,8 @@ Both restart scripts read the same `[restart]` section of `bpq_dashboard.cfg`. T
 
 ## Quick start
 
+For a full step-by-step walkthrough (QRZ signup, sysop credentials, notifications, modem monitoring, the restart button), see **[SETUP.md](SETUP.md)**. The short version:
+
 1. Copy `bpq_dashboard.cfg.example` to `bpq_dashboard.cfg` and fill in the `[station]` section at minimum (your callsign/grid/lat-lng/log directory) — everything else is optional.
 
 **First run**:
@@ -62,6 +64,7 @@ The dashboard opens automatically in your browser at `http://127.0.0.1:5999`.
 
 | File | Purpose |
 |---|---|
+| `SETUP.md` | Full setup walkthrough — start here if this is your first time |
 | `bpq_dashboard.py` | Main script — parses logs, resolves locations, generates HTML |
 | `dashboard_server.py` | Local HTTP server — serves the dashboard, Settings API, and monitoring |
 | `restart_node.ps1` | Windows: config-driven one-click full-stack restart, run detached by `/api/restart-node` |

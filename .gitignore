@@ -2,6 +2,9 @@
 bpq_dashboard.cfg
 welcome_template.txt
 
+# Local backups of the above — never tracked, whole directory ignored
+backups/
+
 # Real BBS user list (contains real callsigns/connect times of other operators)
 bbs_users.txt
 qrz_cache.json

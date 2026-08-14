@@ -19,6 +19,7 @@ A Python script that parses BPQ32 packet radio log files and generates a standal
 - `qrz_cache.json` — cached QRZ XML API results
 - `bpq_history.db` — SQLite history database
 - `N4SFL_Dashboard.html` — generated output
+- `backups/` — whole directory gitignored (added 2026-08-14); dated manual copies of `bpq_dashboard.cfg` live here (e.g. `backups/bpq_dashboard.cfg.2026-08-14.bak`), protected by the same Dropbox sync as the rest of the repo folder but never by git
 
 ## Architecture of bpq_dashboard.py
 The script is one file. Key sections in order:
