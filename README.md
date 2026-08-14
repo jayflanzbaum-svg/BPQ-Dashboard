@@ -19,6 +19,9 @@ Parses BPQ32 log files, fetches live data from the BPQ32 web interface, and gene
 - **Persistent history** — SQLite database accumulates parsed data across runs so no history is lost when BPQ32 rotates log files
 - **Email integration** — QRZ email lookup with in-dashboard override editor; opens Outlook web compose
 - **Light + dark mode** — toggle in the header
+- **In-dashboard Settings page** — configure station identity, QRZ/sysop credentials, and outage notifications without editing any files
+- **Modem monitoring** — optional per-modem (Direwolf/VARA) liveness checks and auto-restart, configured in `bpq_dashboard.cfg`
+- **One-click full-stack restart** — config-driven; works with any BPQ32 stack, DisplayFusion optional
 
 ## Requirements
 
@@ -28,15 +31,15 @@ Parses BPQ32 log files, fetches live data from the BPQ32 web interface, and gene
 
 ## Quick start
 
-1. Copy `bpq_dashboard.cfg.example` to `bpq_dashboard.cfg` and fill in your values.
+1. Copy `bpq_dashboard.cfg.example` to `bpq_dashboard.cfg` and fill in the `[station]` section at minimum (your callsign/grid/lat-lng/log directory) — everything else is optional.
 
-**First run** (saves QRZ credentials):
+**First run**:
 ```
 cd Dashboard
-python bpq_dashboard.py --qrz-user N8FLA --qrz-pass YOURPASSWORD
+python bpq_dashboard.py
 ```
 
-**Subsequent runs** — double-click `refresh.bat`
+**Subsequent runs** — double-click `refresh.bat`, or use `dashboard_server.py`'s Settings page in the browser.
 
 The dashboard opens automatically in your browser at `http://127.0.0.1:5999`.
 
@@ -45,25 +48,32 @@ The dashboard opens automatically in your browser at `http://127.0.0.1:5999`.
 | File | Purpose |
 |---|---|
 | `bpq_dashboard.py` | Main script — parses logs, resolves locations, generates HTML |
-| `dashboard_server.py` | Local HTTP server — serves the dashboard and saves email edits to the DB |
+| `dashboard_server.py` | Local HTTP server — serves the dashboard, Settings API, and monitoring |
+| `restart_node.ps1` | Config-driven one-click full-stack restart, run detached by `/api/restart-node` |
 | `refresh.bat` | Windows one-click refresh — runs the script and opens the browser |
-| `bpq_dashboard.cfg` | Saved credentials (QRZ, BPQ32 token) — created on first run |
+| `bpq_dashboard.cfg.example` | Committed config template — copy to `bpq_dashboard.cfg` and fill in |
+| `bpq_dashboard.cfg` | Your credentials/station config — gitignored, created on first run |
 | `bpq_history.db` | SQLite history database — created on first run |
-| `bbs_users.txt` | Optional manual BBS user list with last-connect dates |
+| `bbs_users.txt.example` | Committed placeholder — copy to `bbs_users.txt` for your own manual user list |
+| `bbs_users.txt` | Your own manual BBS user list with last-connect dates — gitignored |
+| `LICENSE` | MIT license |
 
 ## Configuration
 
-`bpq_dashboard.py` top-of-file constants:
+Everything lives in `bpq_dashboard.cfg` (see `bpq_dashboard.cfg.example` for the full annotated template) — or use the dashboard's own **⚙ Settings** button for the Station/QRZ/Sysop/Notifications sections:
 
-```python
-LOG_DIR   = r"C:\Users\...\BPQ32\Logs"   # path to your BPQ32 log directory
-HOME_CALL = "N4SFL"                        # your node callsign
-HOME_GRID = "EL96XL"                       # your Maidenhead grid
-HOME_LAT  = 26.46                          # your latitude
-HOME_LNG  = -80.10                         # your longitude
-OP_CALL   = "N8FLA"                        # your operator callsign
-LOCATION  = "Delray Beach, FL"
+```ini
+[station]
+home_call = N0CALL
+home_grid = FN31pr
+home_lat  = 41.0
+home_lng  = -74.0
+op_call   = N0CALL
+location  = Anytown, ST
+log_dir   = C:\Users\YourUser\AppData\Roaming\BPQ32\Logs
 ```
+
+More advanced sections — full-stack restart (`[restart]`) and per-modem liveness monitoring (`[modem:NAME]`) — are documented in `bpq_dashboard.cfg.example` and edited directly in the config file rather than the Settings page.
 
 ## bbs_users.txt format
 
@@ -97,6 +107,6 @@ BPQ32 by John Wiseman G8BPQ — cantab.net/users/john.wiseman
 
 ## License
 
-MIT — free to use, modify, and distribute. Credit appreciated but not required.
+MIT — see [LICENSE](LICENSE). Free to use, modify, and distribute. Credit appreciated but not required.
 
 73 de N8FLA

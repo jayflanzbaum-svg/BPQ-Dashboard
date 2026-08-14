@@ -7,12 +7,36 @@
 #
 # All sections are OPTIONAL. The dashboard runs without any of them, but
 # you lose the corresponding feature:
+#   [station]        -> falls back to the constants at the top of bpq_dashboard.py
 #   [qrz]            -> no callsign location lookup, grid-only
 #   [bpq]            -> token kept here for backward compatibility (see [sysop])
 #   [bbs_users]      -> no extra manually-listed BBS users
 #   [sysop]          -> no live partner/user list fetch from BPQ32 web
 #   [classification] -> defaults are used (HOME_CALL/OP_CALL as self, SWITCH as system)
 #   [notifications]  -> no email/SMS alerts on outage transitions
+#   [restart]        -> full-stack restart uses generic BPQ32/VARA/Direwolf process
+#                       names only, and skips the DisplayFusion step
+#   [modem:*]        -> no per-modem (Direwolf/VARA) liveness monitoring
+
+
+# ---------------------------------------------------------------------------
+# Your station identity — used for the map marker, page title, self/gateway
+# callsign checks, and the log directory to scan.
+#
+# This is the easiest thing to get wrong: if you skip this section, the
+# dashboard still runs but uses the placeholder values baked into
+# bpq_dashboard.py (someone else's callsign/grid/log path), which will
+# misclassify every caller. Fill this in first.
+# ---------------------------------------------------------------------------
+[station]
+home_call = N0CALL
+home_grid = FN31pr
+home_lat  = 41.0
+home_lng  = -74.0
+op_call   = N0CALL
+location  = Anytown, ST
+log_dir   = C:\Users\YourUser\AppData\Roaming\BPQ32\Logs
+out_file  = N0CALL_Dashboard.html
 
 
 # ---------------------------------------------------------------------------
@@ -114,3 +138,63 @@ sms_to = REPLACE_ME@vtext.com
 # means an alert fires after roughly this many minutes of downtime.
 # 3 is a reasonable default — filters out brief BPQ restarts.
 alert_after_failures = 3
+
+
+# ---------------------------------------------------------------------------
+# One-click full-stack restart, triggered from the dashboard's "Restart Node"
+# button (/api/restart-node -> restart_node.ps1). All keys optional — the
+# script falls back to a generic BPQ32/VARA/Direwolf/rigctld process list and
+# skips DisplayFusion entirely if this section (or a key in it) is absent.
+# ---------------------------------------------------------------------------
+[restart]
+# Full path to the .bat/.cmd/.ps1 that launches your BPQ32 stack (console,
+# Mail, Chat, VARA, Direwolf, etc). Required for the restart button to do
+# anything beyond closing processes.
+start_script =
+
+# Comma-separated image names to gracefully close / force-kill before
+# relaunching. Default covers the common BPQ32 companion apps — most people
+# don't need to change this.
+close_processes = bpq32.exe,BPQMail.exe,BPQChat.exe,VARA.exe,VARAFM.exe,direwolf.exe,rigctld.exe
+
+# Comma-separated substrings matched against the FULL COMMAND LINE (never
+# bare image name, so this can never kill dashboard_server.py) of any
+# cmd.exe/py.exe/python.exe/pythonw.exe process — use this for your own
+# helper scripts/console tabs that start_script doesn't already close
+# (e.g. a custom weather-bulletin loop, a spotting script, anything you
+# launch alongside BPQ32 that isn't one of the processes above).
+extra_helper_needles =
+
+# Optional: a DisplayFusion window-position-profile name to reapply after
+# the restart (via DisplayFusionCommand.exe -windowpositionprofileload).
+# Leave blank if you don't use DisplayFusion — the step is skipped entirely
+# (and already no-ops if DisplayFusion isn't installed).
+displayfusion_profile =
+
+
+# ---------------------------------------------------------------------------
+# Modem/TNC liveness monitoring — one [modem:NAME] section per Direwolf/VARA
+# instance you want the dashboard to watch and (optionally) auto-restart.
+# Uncomment and duplicate the block below for each modem. NAME is just a
+# label (used in the dashboard UI and logs) — it doesn't need to match
+# anything in BPQ32's own config.
+# ---------------------------------------------------------------------------
+# [modem:direwolf-vhf]
+# enabled      = true
+# type         = direwolf        ; direwolf | vara
+# host         = 127.0.0.1
+# port         = 8001            ; Direwolf's AGW/KISS port, or VARA's cmd port
+# bpq_port     = 4               ; matches PORT= number in bpq32.cfg (optional)
+# exe          = C:\path\to\direwolf.exe
+# config       = C:\path\to\direwolf.conf
+# log          = C:\path\to\direwolf.log
+# autorestart  = false           ; true to let the dashboard relaunch it on failure
+#
+# [modem:vara-hf]
+# enabled      = true
+# type         = vara
+# host         = 127.0.0.1
+# port         = 8300
+# exe          = C:\Program Files (x86)\VARA\VARA.exe
+# autorestart  = false           ; VARA is usually owned by BPQ32 itself —
+#                                 ; leave false and use the full-stack restart instead

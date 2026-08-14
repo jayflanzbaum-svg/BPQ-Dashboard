@@ -1,5 +1,5 @@
 """
-N4SFL Dashboard Server — minimal local HTTP server.
+BPQ32 Dashboard Server — minimal local HTTP server.
 Serves the dashboard HTML and provides an API endpoint for saving emails to the DB.
 Runs on http://127.0.0.1:5999
 """
@@ -223,6 +223,41 @@ def liveness_probe():
 
 
 # ─── Notification helpers ────────────────────────────────────────────────────
+_station_cfg = {"home_call": ""}
+
+
+def _load_station_cfg():
+    """Load [station] section from bpq_dashboard.cfg — overrides LOG_DIR/HTML_FILE
+    and populates _station_cfg (home_call is used in notification text)."""
+    global _station_cfg, LOG_DIR, HTML_FILE
+    _station_cfg = {"home_call": ""}
+    if not CFG_FILE.exists():
+        return
+    try:
+        cfg = configparser.ConfigParser()
+        cfg.read(CFG_FILE)
+        if not cfg.has_section("station"):
+            return
+        st = cfg["station"]
+        _station_cfg["home_call"] = st.get("home_call", fallback="").strip().upper()
+        LOG_DIR   = st.get("log_dir", fallback=LOG_DIR)
+        HTML_FILE = SCRIPT_DIR / st.get("out_file", fallback=HTML_FILE.name)
+    except Exception as e:
+        print(f"  Could not load station config: {e}")
+
+
+def _gw_label():
+    """'{HOME_CALL}-8' once configured, a generic fallback until then."""
+    hc = _station_cfg.get("home_call") or ""
+    return f"{hc}-8" if hc else "BPQ32 node"
+
+
+def _call_prefix():
+    """'{HOME_CALL} ' once configured, else no prefix at all."""
+    hc = _station_cfg.get("home_call") or ""
+    return f"{hc} " if hc else ""
+
+
 def _load_notify_cfg():
     """Load [notifications] section from bpq_dashboard.cfg. Sets _notify_cfg."""
     global _notify_cfg
@@ -315,7 +350,7 @@ def _send_outage_alert():
     else:
         elapsed = "n/a"
 
-    subj  = "N4SFL-8 BBS unreachable"
+    subj  = f"{_gw_label()} BBS unreachable"
     email_body = (
         f"BPQ32 is unreachable.\n"
         f"Last successful contact: {last_success_pretty} ({elapsed} ago).\n"
@@ -330,7 +365,7 @@ def _send_outage_alert():
             hhmm_last = "?"
     else:
         hhmm_last = "n/a"
-    sms_body = f"N4SFL-8 DOWN {hhmm_now} last ok {hhmm_last}"
+    sms_body = f"{_gw_label()} DOWN {hhmm_now} last ok {hhmm_last}"
 
     for to_addr, body, kind in [
         (_notify_cfg.get("email_to"), email_body, "email"),
@@ -364,14 +399,14 @@ def _send_recovery_alert():
         duration_s = 0
         duration   = "?"
 
-    subj = "N4SFL-8 BBS recovered"
+    subj = f"{_gw_label()} BBS recovered"
     email_body = (
         f"BPQ32 is reachable again.\n"
         f"Down from {downtime_pretty} to {recovery_pretty}.\n"
         f"Outage duration: {duration}."
     )
     hhmm_now = datetime.now().strftime("%H:%M")
-    sms_body = f"N4SFL-8 UP {hhmm_now} down {duration}"
+    sms_body = f"{_gw_label()} UP {hhmm_now} down {duration}"
 
     for to_addr, body, kind in [
         (_notify_cfg.get("email_to"), email_body, "email"),
@@ -694,7 +729,7 @@ def _send_modem_alerts_batch(events):
         sms_words.append(sms)
     subj = headlines[0] if len(events) == 1 else f"{len(events)} modems: " + "; ".join(headlines)
     email_body = "\n".join(email_lines)
-    sms_body   = "N4SFL " + "; ".join(sms_words)
+    sms_body   = _call_prefix() + "; ".join(sms_words)
     for to_addr, body, knd in [(_notify_cfg.get("email_to"), email_body, "email"),
                                (_notify_cfg.get("sms_to"),   sms_body,   "sms")]:
         if not to_addr:
@@ -910,6 +945,87 @@ def _write_welcome_template(text):
     return (True, "")
 
 
+def _read_settings_masked():
+    """Current bpq_dashboard.cfg contents for the Settings page. Station
+    fields are returned plaintext; password fields are reduced to a
+    '*_set' boolean so a secret already on disk is never echoed back to
+    the browser."""
+    cfg = configparser.ConfigParser()
+    if CFG_FILE.exists():
+        cfg.read(CFG_FILE)
+
+    def sec(name):
+        return cfg[name] if cfg.has_section(name) else {}
+    st, qrz, sysop, notif = sec("station"), sec("qrz"), sec("sysop"), sec("notifications")
+    return {
+        "station": {
+            "home_call": st.get("home_call", ""), "home_grid": st.get("home_grid", ""),
+            "home_lat": st.get("home_lat", ""), "home_lng": st.get("home_lng", ""),
+            "op_call": st.get("op_call", ""), "location": st.get("location", ""),
+            "log_dir": st.get("log_dir", ""),
+        },
+        "qrz": {"username": qrz.get("username", ""), "password_set": bool(qrz.get("password", ""))},
+        "sysop": {"username": sysop.get("username", ""), "password_set": bool(sysop.get("password", ""))},
+        "notifications": {
+            "enabled": str(notif.get("enabled", "false")).strip().lower() == "true",
+            "smtp_host": notif.get("smtp_host", ""), "smtp_port": notif.get("smtp_port", ""),
+            "smtp_user": notif.get("smtp_user", ""), "smtp_pass_set": bool(notif.get("smtp_pass", "")),
+            "from_addr": notif.get("from_addr", ""), "email_to": notif.get("email_to", ""),
+            "sms_to": notif.get("sms_to", ""), "alert_after_failures": notif.get("alert_after_failures", ""),
+        },
+    }
+
+
+def _write_settings(data):
+    """Merge posted Settings-page fields into bpq_dashboard.cfg. Blank text
+    fields and blank password fields both mean 'leave unchanged' — this
+    never destructively clears a saved value. Returns (ok, error_msg)."""
+    try:
+        cfg = configparser.ConfigParser()
+        if CFG_FILE.exists():
+            cfg.read(CFG_FILE)
+
+        if not cfg.has_section("station"):
+            cfg.add_section("station")
+        st_in = data.get("station", {})
+        for k in ("home_call", "home_grid", "home_lat", "home_lng", "op_call", "location", "log_dir"):
+            v = str(st_in.get(k, "")).strip()
+            if v:
+                cfg.set("station", k, v)
+
+        def _merge_creds(section, in_data):
+            if not cfg.has_section(section):
+                cfg.add_section(section)
+            user = str(in_data.get("username", "")).strip()
+            if user:
+                cfg.set(section, "username", user)
+            pw = str(in_data.get("password", ""))
+            if pw:
+                cfg.set(section, "password", pw)
+
+        _merge_creds("qrz", data.get("qrz", {}))
+        _merge_creds("sysop", data.get("sysop", {}))
+
+        if not cfg.has_section("notifications"):
+            cfg.add_section("notifications")
+        notif_in = data.get("notifications", {})
+        cfg.set("notifications", "enabled", "true" if notif_in.get("enabled") else "false")
+        for k in ("smtp_host", "smtp_port", "smtp_user", "from_addr", "email_to",
+                  "sms_to", "alert_after_failures"):
+            v = str(notif_in.get(k, "")).strip()
+            if v:
+                cfg.set("notifications", k, v)
+        smtp_pass = str(notif_in.get("smtp_pass", ""))
+        if smtp_pass:
+            cfg.set("notifications", "smtp_pass", smtp_pass)
+
+        with open(CFG_FILE, "w", encoding="utf-8") as f:
+            cfg.write(f)
+        return (True, "")
+    except Exception as e:
+        return (False, f"{type(e).__name__}: {e}")
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args): pass
 
@@ -941,6 +1057,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, json.dumps({"ok": True, "port": PORT}).encode())
         elif path == "/api/welcome-template":
             self._send(200, json.dumps({"text": _read_welcome_template()}).encode())
+        elif path == "/api/settings":
+            self._send(200, json.dumps(_read_settings_masked()).encode())
         else:
             self._send(404, b'{"error":"not found"}')
 
@@ -1132,6 +1250,25 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(500, json.dumps({"error": err}).encode())
             except Exception as e:
                 self._send(500, json.dumps({"error": str(e)}).encode())
+        elif path == "/api/settings":
+            # Saves station/QRZ/sysop/notification settings, then reloads the
+            # in-process config and kicks off a rebuild so the change is
+            # visible without a manual server restart.
+            body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            try:
+                data = json.loads(body) if body else {}
+                ok, err = _write_settings(data)
+                if ok:
+                    _load_station_cfg()
+                    _load_notify_cfg()
+                    _load_modem_cfg()
+                    print("  Settings updated — rebuilding dashboard")
+                    threading.Thread(target=_trigger_rebuild, daemon=True).start()
+                    self._send(200, json.dumps({"ok": True}).encode())
+                else:
+                    self._send(500, json.dumps({"error": err}).encode())
+            except Exception as e:
+                self._send(500, json.dumps({"error": str(e)}).encode())
         else:
             self._send(404, b'{"error":"not found"}')
 
@@ -1153,7 +1290,10 @@ if __name__ == "__main__":
     if is_running():
         print(f"Server already running on http://127.0.0.1:{PORT}")
     else:
-        # Notification config + last-known node state restored before any thread starts.
+        # Station identity first — LOG_DIR/HTML_FILE must resolve before the
+        # watcher thread below reads LOG_DIR. Notification config + last-known
+        # node state restored before any thread starts.
+        _load_station_cfg()
         _load_notify_cfg()
         _load_modem_cfg()
         _load_node_state_at_startup()
@@ -1170,6 +1310,7 @@ if __name__ == "__main__":
         print(f"  Liveness probe active — {PROBE_URL} every {PROBE_INTERVAL}s")
 
         server = HTTPServer(("127.0.0.1", PORT), Handler)
-        print(f"N4SFL Dashboard Server  →  http://127.0.0.1:{PORT}")
+        hc = _station_cfg.get("home_call") or "BPQ32"
+        print(f"{hc} Dashboard Server  →  http://127.0.0.1:{PORT}")
         try: server.serve_forever()
         except KeyboardInterrupt: print("\nStopped.")

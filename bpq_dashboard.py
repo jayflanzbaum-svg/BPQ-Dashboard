@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-N4SFL BBS Log Parser — generates a standalone HTML dashboard
+BPQ32 BBS Log Parser — generates a standalone HTML dashboard
 Reads BPQ32 logs from: C:/Users/Jason/AppData/Roaming/BPQ32/Logs
 
 Usage:
@@ -111,7 +111,7 @@ class QRZClient:
             time.sleep(QRZ_THROTTLE - elapsed)
         url = QRZ_URL + "?" + urlencode(params)
         try:
-            req = Request(url, headers={"User-Agent": "N4SFL-BPQ-Dashboard/1.0"})
+            req = Request(url, headers={"User-Agent": f"{HOME_CALL}-BPQ-Dashboard/1.0"})
             with urlopen(req, timeout=4) as resp:
                 self._last_req = time.time()
                 return ET.fromstring(resp.read())
@@ -136,7 +136,7 @@ class QRZClient:
     def login(self) -> bool:
         print(f"  Logging in to QRZ as {self.username}...")
         root = self._get({"username": self.username, "password": self.password,
-                          "agent": "N4SFL-BPQ-Dashboard/1.0"})
+                          "agent": f"{HOME_CALL}-BPQ-Dashboard/1.0"})
         if root is None:
             return False
         ns  = self._ns(root)
@@ -305,7 +305,7 @@ class Stats:
     def record_active(self, call: str, file_date_6: str):
         """Record that a station was active on a given YYMMDD date."""
         base = strip_ssid(call)
-        if base.startswith("N4SFL"):
+        if base.startswith(HOME_CALL):
             return
         try:
             iso = datetime.strptime("20" + file_date_6, "%Y%m%d").strftime("%Y-%m-%d")
@@ -429,7 +429,7 @@ def parse_cms_access(files, s: Stats):
                 session_active = True
                 # Derive local date from connect-line UTC timestamp + filename date.
                 session_date   = _bpq_utc_to_local_date6(file_date, cm.group(1))
-                if current_call.startswith("N4SFL"):
+                if current_call.startswith(HOME_CALL):
                     s.cms_polls += 1
                     s.daily[session_date]["cms"] += 1
                 else:
@@ -460,7 +460,7 @@ def parse_cms_access(files, s: Stats):
 
             # Frequency from ;SR: line → VARA HF or VARA FM
             srm = sr_re.match(line)
-            if srm and current_call and not current_call.startswith("N4SFL"):
+            if srm and current_call and not current_call.startswith(HOME_CALL):
                 freq_hz = int(srm.group(1))
                 mode    = freq_to_mode(freq_hz)
                 if mode:
@@ -478,14 +478,14 @@ def parse_cms_access(files, s: Stats):
                     s.gateway_users[base]["grid"] = gm.group(1).upper()
 
             clm = client_re.search(line)
-            if clm and current_call and not current_call.startswith("N4SFL"):
+            if clm and current_call and not current_call.startswith(HOME_CALL):
                 base = strip_ssid(current_call)
                 if base in s.gateway_users:
                     s.gateway_users[base]["client"] = clm.group(0).strip("[]")
 
             if fc_re.match(line):
                 s.daily[session_date]["msgs"] += 1
-                if current_call and not current_call.startswith("N4SFL"):
+                if current_call and not current_call.startswith(HOME_CALL):
                     base = strip_ssid(current_call)
                     if base in s.gateway_users:
                         s.gateway_users[base]["msgs"] += 1
@@ -493,7 +493,7 @@ def parse_cms_access(files, s: Stats):
             dm = disc_re.search(line)
             if dm:
                 sent = int(dm.group(1)); rcvd = int(dm.group(2))
-                if current_call and not current_call.startswith("N4SFL"):
+                if current_call and not current_call.startswith(HOME_CALL):
                     base = strip_ssid(current_call)
                     if base in s.gateway_users:
                         s.gateway_users[base]["bytes_sent"] += sent
@@ -509,7 +509,7 @@ def parse_connect_log(files, s: Stats):
         r"^(\d{2}:\d{2}:\d{2})\s+Call from\s+(\S+)(?:\s+at Node \S+)?\s+to\s+(\S+)\s+Mode\s+(.+)"
     )
     # Gateway ports — connects here are Winlink RMS users
-    GATEWAY_PORTS = {"N4SFL-10", "N4SFL-11"}
+    GATEWAY_PORTS = {f"{HOME_CALL}-10", f"{HOME_CALL}-11"}
 
     for fp in files:
         m = re.search(r"(\d{6})", os.path.basename(fp))
@@ -525,7 +525,7 @@ def parse_connect_log(files, s: Stats):
                 # correct local-day bucket.
                 local_date = _bpq_utc_to_local_date6(file_date, cm.group(1))
                 # Skip own auto-connects
-                if call in ("N4SFL",):
+                if call in (HOME_CALL,):
                     continue
                 # Connects to gateway port = Winlink RMS users, not BBS callers.
                 # Capture their mode then skip BBS accounting.
@@ -589,7 +589,7 @@ def parse_bbs_log(files, s: Stats):
                 current_peer  = strip_ssid(co.group(3))
                 peer_attempt  = True
                 current_freq  = None  # reset — RADIO line comes after
-                if current_peer in ("RMS", "N4SFL", HOME_CALL):
+                if current_peer in ("RMS", HOME_CALL):
                     peer_attempt = False
                     continue
                 if current_peer not in s.forward_peers:
@@ -772,7 +772,7 @@ def email_cell(email: str, call: str) -> str:
                 f"vertical-align:middle;opacity:.6' onmouseover=\"this.style.opacity=1\" onmouseout=\"this.style.opacity=.6\">"
                 f"{pencil}</button>")
     if email:
-        subject = urllib.parse.quote(f"Ham radio — {call} via N4SFL-8")
+        subject = urllib.parse.quote(f"Ham radio — {call} via {HOME_CALL}-8")
         href    = f"{OUTLOOK_URL}?to={urllib.parse.quote(email)}&subject={subject}"
         return (f"<td style='text-align:center;white-space:nowrap'>"
                 f"<a href='{href}' target='_blank' title='{email}' "
@@ -1137,7 +1137,7 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
                 pass
         # Dates active on the GATEWAY specifically (not this station's BBS
         # activity) — so the date-window filter only shows them as a gateway
-        # user on days they actually used N4SFL-10 as an RMS. For stations
+        # user on days they actually used the gateway port as an RMS. For stations
         # whose CMS logs have rotated away we have no gateway-specific dates;
         # fall back to overall activity dates so they still filter sensibly
         # (an empty list would make the JS show them in every window).
@@ -1151,9 +1151,18 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
         msgs_count  = gv.get("msgs", 0)
         data_str    = fmt_bytes(total_bytes)
         gw_call_h = f"<a href='https://www.qrz.com/db/{call}' target='_blank' style='color:inherit;text-decoration:none' title='QRZ page'>{call}</a>" if gc else call
+        # Cross-reference against the BBS User Detail table (s.bbs_callers,
+        # same base-callsign keying) — flags stations that reach the gateway port
+        # (Winlink) but also connect directly to the BBS, vs. pure Winlink-only clients.
+        _is_bbs_user = call in s.bbs_callers
+        _bbs_user_h = (
+            "<span style='color:#22c55e;font-weight:600' title='Also connects to the BBS directly — see BBS User Detail'>&#10003; Yes</span>"
+            if _is_bbs_user else "<span style='color:#94a3b8'>&mdash;</span>"
+        )
         gw_rows += (
             f"<tr data-call='{call}' data-dates='{','.join(dates_active)}'>"
             f"<td style='font-weight:600' data-v='{call}'>{gw_call_h}</td>"
+            f"<td style='text-align:center' data-v='{1 if _is_bbs_user else 0}'>{_bbs_user_h}</td>"
             f"<td style='color:#8b949e;font-size:.8em' data-v='{loc_sort}'>{loc}</td>"
             f"<td style='color:#8b949e;font-size:.8em' data-v='{dist_sort}'>{dist_h}</td>"
             f"<td data-v='{mode_sort}'>{mode_h}</td>"
@@ -1164,7 +1173,8 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
             f"<td style='text-align:right;font-size:.8em' data-v='{total_bytes}'>{data_str}</td>"
             f"{winlink_cell(call)}"
             f"<td style='text-align:center;white-space:nowrap'>"
-            f"<span class='wlc-status' id='wlc-{call}'></span>"
+            f"<span class='wlc-status' id='wlc-{call}' onclick=\"toggleWelcomed('{call}')\" "
+            f"style='cursor:pointer'></span>"
             f"<button onclick=\"openWelcome('{call}')\" title='Compose welcome message' "
             f"style='background:none;border:none;cursor:pointer;color:#64748b;padding:2px;margin-left:4px;"
             f"vertical-align:middle;opacity:.6' onmouseover=\"this.style.opacity=1\" onmouseout=\"this.style.opacity=.6\">"
@@ -1964,7 +1974,12 @@ body.dark th.sort.asc::after,body.dark th.sort.desc::after{{color:#2dd4bf}}
 
 .ft{{text-align:center;color:#94a3b8;font-size:.72rem;padding:14px 0 4px;border-top:1px solid #e2e8f0;margin-top:8px}}
 body.dark .ft{{border-color:#334155}}
-body.dark #wlc-modal>div,body.dark #em-modal>div{{background:#1e293b;color:#e2e8f0}}
+body.dark #wlc-modal>div,body.dark #em-modal>div,body.dark #settings-modal>div{{background:#1e293b;color:#e2e8f0}}
+#settings-modal label{{font-size:.82rem;color:#475569}}
+body.dark #settings-modal label{{color:#94a3b8}}
+#settings-modal input{{padding:6px 10px;border:1.5px solid #e2e8f0;border-radius:6px;font-size:.85rem;font-family:inherit;outline:none;box-sizing:border-box;width:100%}}
+#settings-modal input:focus{{border-color:#8b5cf6}}
+body.dark #settings-modal input{{background:#0f172a;border-color:#334155;color:#e2e8f0}}
 body.dark #wlc-text,body.dark #em-input{{background:#0f172a;border-color:#334155;color:#e2e8f0}}
 
 /* ── responsive ── */
@@ -1988,6 +2003,7 @@ body.dark #wlc-text,body.dark #em-input{{background:#0f172a;border-color:#334155
   </div>
   <div class="hdr-right">
     {_chips_html}
+    <button class="tog" onclick="openSettings()">⚙ Settings</button>
     <button class="tog" onclick="toggleTheme()"><span id="ti">🌙</span><span id="tl">Dark mode</span></button>
   </div>
 </div>
@@ -2026,7 +2042,7 @@ body.dark #wlc-text,body.dark #em-input{{background:#0f172a;border-color:#334155
   <div class="kpi kpi-purple">
     <div class="kpi-label">Winlink Gateway Users</div>
     <div class="kpi-value" id="kv-gw" data-total="{n_gw_users}">{n_gw_users}</div>
-    <div class="kpi-sub">Stations using N4SFL-10 as RMS</div>
+    <div class="kpi-sub">Stations using {HOME_CALL}-10 as RMS</div>
   </div>
   <div class="kpi {'kpi-red' if n_crashes else 'kpi-green'}" id="kpi-crashes-card">
     <div class="kpi-label">Crashes / Restarts</div>
@@ -2131,14 +2147,15 @@ body.dark #wlc-text,body.dark #em-input{{background:#0f172a;border-color:#334155
   <table id="gw-table">
     <tr>
       <th class="sort" data-col="0" onclick="sortGw(this)">Callsign</th>
-      <th class="sort" data-col="1" onclick="sortGw(this)">Location</th>
-      <th class="sort" data-col="2" onclick="sortGw(this)">Distance</th>
-      <th class="sort" data-col="3" onclick="sortGw(this)">Mode</th>
-      <th class="sort" data-col="4" onclick="sortGw(this)">Bands</th>
-      <th class="sort" data-col="5" onclick="sortGw(this)">Client</th>
-      <th class="sort" data-col="6" onclick="sortGw(this)">Sessions</th>
-      <th class="sort" data-col="7" onclick="sortGw(this)">Messages</th>
-      <th class="sort" data-col="8" onclick="sortGw(this)">Data</th>
+      <th class="sort" data-col="1" onclick="sortGw(this)">BBS User</th>
+      <th class="sort" data-col="2" onclick="sortGw(this)">Location</th>
+      <th class="sort" data-col="3" onclick="sortGw(this)">Distance</th>
+      <th class="sort" data-col="4" onclick="sortGw(this)">Mode</th>
+      <th class="sort" data-col="5" onclick="sortGw(this)">Bands</th>
+      <th class="sort" data-col="6" onclick="sortGw(this)">Client</th>
+      <th class="sort" data-col="7" onclick="sortGw(this)">Sessions</th>
+      <th class="sort" data-col="8" onclick="sortGw(this)">Messages</th>
+      <th class="sort" data-col="9" onclick="sortGw(this)">Data</th>
       <th>Winlink</th>
       <th>Welcome</th>
     </tr>
@@ -2181,6 +2198,59 @@ body.dark #wlc-text,body.dark #em-input{{background:#0f172a;border-color:#334155
       <button onclick="sendViaWinlink()" style="padding:8px 22px;border:none;border-radius:8px;background:#8b5cf6;color:#fff;cursor:pointer;font-size:.9rem;font-weight:600">Send via Winlink</button>
       <button onclick="copyWelcome()" style="padding:8px 22px;border:none;border-radius:8px;background:#6366f1;color:#fff;cursor:pointer;font-size:.9rem;font-weight:600">Copy to clipboard</button>
       <button onclick="markWelcomed()" style="padding:8px 22px;border:none;border-radius:8px;background:#22c55e;color:#fff;cursor:pointer;font-size:.9rem;font-weight:600">Mark as sent</button>
+    </div>
+  </div>
+</div>
+
+<!-- Settings modal -->
+<div id="settings-modal" style="display:none;position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,.5);z-index:9999;align-items:center;justify-content:center">
+  <div style="background:#fff;border-radius:14px;padding:28px 32px;min-width:460px;max-width:640px;max-height:82vh;overflow-y:auto;box-shadow:0 20px 60px rgba(0,0,0,.3)">
+    <div style="font-weight:700;font-size:1.05rem;margin-bottom:16px">⚙ Settings</div>
+
+    <div style="font-weight:600;font-size:.85rem;color:#8b5cf6;margin-bottom:8px">Station</div>
+    <div style="display:grid;grid-template-columns:110px 1fr;gap:8px 12px;align-items:center;margin-bottom:16px">
+      <label for="set-home_call">Callsign</label><input id="set-home_call" placeholder="N0CALL">
+      <label for="set-op_call">Operator</label><input id="set-op_call" placeholder="N0CALL">
+      <label for="set-home_grid">Grid</label><input id="set-home_grid" placeholder="FN31pr">
+      <label for="set-home_lat">Latitude</label><input id="set-home_lat" type="number" step="any" placeholder="41.0">
+      <label for="set-home_lng">Longitude</label><input id="set-home_lng" type="number" step="any" placeholder="-74.0">
+      <label for="set-location">Location</label><input id="set-location" placeholder="Anytown, ST">
+      <label for="set-log_dir">Log directory</label><input id="set-log_dir" placeholder="C:\\Users\\YourUser\\AppData\\Roaming\\BPQ32\\Logs">
+    </div>
+
+    <div style="font-weight:600;font-size:.85rem;color:#8b5cf6;margin-bottom:8px">QRZ lookup</div>
+    <div style="display:grid;grid-template-columns:110px 1fr;gap:8px 12px;align-items:center;margin-bottom:16px">
+      <label for="set-qrz-user">Username</label><input id="set-qrz-user">
+      <label for="set-qrz-pass">Password</label><input id="set-qrz-pass" type="password" placeholder="(unchanged)">
+    </div>
+
+    <div style="font-weight:600;font-size:.85rem;color:#8b5cf6;margin-bottom:8px">BPQ32 sysop credentials</div>
+    <div style="font-size:.75rem;color:#64748b;margin-bottom:8px">From the USER= line in the Telnet port block of bpq32.cfg — used to fetch the partner/user lists.</div>
+    <div style="display:grid;grid-template-columns:110px 1fr;gap:8px 12px;align-items:center;margin-bottom:16px">
+      <label for="set-sysop-user">Username</label><input id="set-sysop-user">
+      <label for="set-sysop-pass">Password</label><input id="set-sysop-pass" type="password" placeholder="(unchanged)">
+    </div>
+
+    <div style="font-weight:600;font-size:.85rem;color:#8b5cf6;margin-bottom:8px">
+      <label style="font-weight:600;cursor:pointer"><input id="set-notif-enabled" type="checkbox" style="vertical-align:middle;margin-right:6px">Outage email/SMS notifications</label>
+    </div>
+    <div style="display:grid;grid-template-columns:110px 1fr;gap:8px 12px;align-items:center;margin-bottom:18px">
+      <label for="set-smtp-host">SMTP host</label><input id="set-smtp-host" placeholder="smtp.example.com">
+      <label for="set-smtp-port">SMTP port</label><input id="set-smtp-port" type="number" placeholder="465">
+      <label for="set-smtp-user">SMTP user</label><input id="set-smtp-user">
+      <label for="set-smtp-pass">SMTP password</label><input id="set-smtp-pass" type="password" placeholder="(unchanged)">
+      <label for="set-from-addr">From address</label><input id="set-from-addr">
+      <label for="set-email-to">Alert email to</label><input id="set-email-to">
+      <label for="set-sms-to">Alert SMS to</label><input id="set-sms-to" placeholder="number@carrier-gateway.com">
+      <label for="set-alert-after">Fails before alert</label><input id="set-alert-after" type="number" min="1" placeholder="3">
+    </div>
+
+    <div style="font-size:.78rem;color:#64748b;margin-bottom:14px">Full-stack restart and modem-monitoring config are more advanced — edit <code>bpq_dashboard.cfg</code>'s <code>[restart]</code> / <code>[modem:*]</code> sections directly (see <code>bpq_dashboard.cfg.example</code>). Want to edit the default <a href="#" onclick="closeSettings();openWelcome('');return false" style="color:#8b5cf6">welcome message template</a>?</div>
+
+    <div id="settings-status" style="font-size:.8rem;min-height:1.2em;margin-bottom:10px"></div>
+    <div style="display:flex;gap:10px;justify-content:flex-end">
+      <button onclick="closeSettings()" style="padding:8px 18px;border:1px solid #e2e8f0;border-radius:8px;background:#fff;cursor:pointer;font-size:.9rem">Cancel</button>
+      <button onclick="saveSettings()" style="padding:8px 22px;border:none;border-radius:8px;background:#8b5cf6;color:#fff;cursor:pointer;font-size:.9rem;font-weight:600">Save &amp; rebuild</button>
     </div>
   </div>
 </div>
@@ -2306,7 +2376,7 @@ function sortGw(th){{
   th.classList.add(_gwSortAsc?'asc':'desc');
   const tbody=document.getElementById('gw-tbody');
   const rows=Array.from(tbody.querySelectorAll('tr'));
-  const num=col===2||col===6||col===8;
+  const num=col===1||col===3||col===7||col===9;
   rows.sort((a,b)=>{{
     const av=a.cells[col]?.dataset?.v??a.cells[col]?.textContent??'';
     const bv=b.cells[col]?.dataset?.v??b.cells[col]?.textContent??'';
@@ -2479,6 +2549,7 @@ function applyPreset(val) {{
   else if(val==='week')     {{ const d=new Date(); d.setDate(d.getDate()-6); from=isoLocal(d); }}
   else if(val==='month')    {{ from=isoFirstOfMonth(); }}
   else if(val==='year')     {{ from=isoFirstOfYear(); }}
+  localStorage.setItem('df-state', JSON.stringify({{preset:val, from, to}}));
   filterByRange(from, to, val==='all');
 }}
 
@@ -2486,6 +2557,7 @@ function applyCustom() {{
   const from=document.getElementById('df-from').value;
   const to  =document.getElementById('df-to').value;
   if(!from||!to){{ alert('Please enter both start and end dates.'); return; }}
+  localStorage.setItem('df-state', JSON.stringify({{preset:'custom', from, to}}));
   filterByRange(from, to, false);
 }}
 
@@ -2799,26 +2871,14 @@ document.addEventListener('keydown', e => {{
 // ── Welcome message modal ────────────────────────────────────────────────────
 let _wlcCall = '';
 
-// Built-in default, used until Jason saves his own template (or if the
-// dashboard server is unreachable when the saved one would otherwise load).
+// Built-in default, used until the sysop saves their own template (or if
+// the dashboard server is unreachable when the saved one would otherwise
+// load). Kept generic on purpose — customize via the welcome-message editor.
 const DEFAULT_WELCOME_TEMPLATE =
   'Hi {{{{CALL}}}},\\n\\n' +
-  'Thanks for connecting through the N4SFL gateway — glad to have you on the system. ' +
-  'Whether you\\'re into HF, VHF, or just exploring what packet and Winlink can do, I think you\\'ll find some useful tools here.\\n\\n' +
-  'I wanted to let you know there\\'s also a local BBS available (N4SFL-1) that you can access over RF, with a few apps designed to work well over radio and low-speed links:\\n\\n' +
-  '  \\u2022 OPENAI — ask anything, get AI-generated answers\\n' +
-  '  \\u2022 SPOTS — live band/mode/location spot counts (PSKReporter feed)\\n' +
-  '  \\u2022 WX — on-demand weather report & GRIB by zip code\\n' +
-  '  \\u2022 Daily WX bulletin — a regional wind/rain GRIB pack + 48hr forecast, generated automatically 3x/day and posted to the BBS file area\\n\\n' +
-  'These can be useful for general ops, and especially in situations where internet access is limited.\\n\\n' +
-  'Quick access to the BBS:\\n' +
-  '  \\u2022 VHF Packet: 145.030 MHz (1200 baud)\\n' +
-  '  \\u2022 HF VARA (recommended): 7.1032 USB (BW500) or 14.1065 USB\\n\\n' +
-  'Once connected:\\n' +
-  'Type: BBS\\n' +
-  'Then: HELP\\n\\n' +
-  'No need to reply — just wanted to make sure you knew it was available.\\n\\n' +
-  '73,\\nJason N4SFL';
+  'Thanks for connecting through the {HOME_CALL} gateway — glad to have you on the system.\\n\\n' +
+  'No need to reply — just wanted to make sure you knew this was here.\\n\\n' +
+  '73,\\n{OP_CALL} {HOME_CALL}';
 
 let WELCOME_TEMPLATE = DEFAULT_WELCOME_TEMPLATE;
 
@@ -2875,19 +2935,39 @@ async function saveAsTemplate() {{
 const _svgCheck = `<svg xmlns='http://www.w3.org/2000/svg' width='15' height='15' viewBox='0 0 24 24' fill='none' stroke='#22c55e' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'><polyline points='20 6 9 17 4 12'/></svg>`;
 const _svgX = `<svg xmlns='http://www.w3.org/2000/svg' width='15' height='15' viewBox='0 0 24 24' fill='none' stroke='#ef4444' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'><line x1='18' y1='6' x2='6' y2='18'/><line x1='6' y1='6' x2='18' y2='18'/></svg>`;
 
+function _wlcIcon(sent) {{
+  return sent
+    ? `<span style="vertical-align:middle" title="Welcomed \\u2014 click to unmark">${{_svgCheck}}</span>`
+    : `<span style="vertical-align:middle" title="Not yet welcomed \\u2014 click to mark as sent">${{_svgX}}</span>`;
+}}
+
 function initWelcomeStatus() {{
   document.querySelectorAll('.wlc-status').forEach(el => {{
     const call = el.id.replace('wlc-','');
     const sent = localStorage.getItem('wlc-sent-' + call);
-    el.innerHTML = sent ? `<span style="vertical-align:middle;cursor:default" title="Welcomed">${{_svgCheck}}</span>`
-                        : `<span style="vertical-align:middle;cursor:default" title="Not yet welcomed">${{_svgX}}</span>`;
+    el.innerHTML = _wlcIcon(!!sent);
   }});
 }}
 
+function toggleWelcomed(call) {{
+  const key = 'wlc-sent-' + call;
+  const el = document.getElementById('wlc-' + call);
+  if (localStorage.getItem(key)) {{
+    localStorage.removeItem(key);
+    if (el) el.innerHTML = _wlcIcon(false);
+  }} else {{
+    localStorage.setItem(key, new Date().toISOString());
+    if (el) el.innerHTML = _wlcIcon(true);
+  }}
+}}
+
 function openWelcome(call) {{
-  _wlcCall = call;
-  document.getElementById('wlc-call').textContent = call;
-  document.getElementById('wlc-text').value = buildWelcomeMsg(call);
+  // call === '' (from the Settings page's template link) opens the raw
+  // template for editing, with the {{{{CALL}}}} placeholder left intact
+  // rather than substituted for a specific recipient.
+  _wlcCall = call || '';
+  document.getElementById('wlc-call').textContent = call || '(default template)';
+  document.getElementById('wlc-text').value = call ? buildWelcomeMsg(call) : WELCOME_TEMPLATE;
   document.getElementById('wlc-status').textContent = '';
   document.getElementById('wlc-modal').style.display = 'flex';
 }}
@@ -2913,36 +2993,18 @@ function copyWelcome() {{
 function sendViaWinlink() {{
   if (!_wlcCall) return;
   const body = document.getElementById('wlc-text').value;
-  // //WL2K R/ prefix is the Winlink "Routine" precedence indicator and also
-  // bypasses ACCEPTLIST filters on the recipient side \u2014 see winlink.org/HELP
-  const subj = '//WL2K R/Welcome to N4SFL gateway';
-  const mailto = 'mailto:' + _wlcCall + '@winlink.org'
-    + '?subject=' + encodeURIComponent(subj)
-    + '&body=' + encodeURIComponent(body);
-
-  // Programmatic anchor click is more reliable than window.open() for
-  // protocol handlers \u2014 modern browsers may try to open the URL as a tab
-  // when called via window.open(), which causes the external app launch
-  // to fail silently. The hidden-anchor approach preserves the user-gesture
-  // context so Windows hands the URL to the registered mailto handler
-  // (Winlink Express, in this setup).
-  const a = document.createElement('a');
-  a.href = mailto;
-  a.style.display = 'none';
-  // Don't set target='_blank' \u2014 that's what makes window.open fail; we want
-  // the OS to handle the protocol, not the browser to open a new tab first.
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-
-  // Pre-load the body into the clipboard as a fallback so if mailto fails
-  // to launch Winlink Express (no handler registered, browser blocked it,
-  // wrong default app, etc.) the user can still paste manually.
-  navigator.clipboard.writeText(body).catch(()=>{{}});
+  const subj = 'Welcome to {HOME_CALL} gateway';
+  // Same BPQ-Alt-Webmail compose deep link as the envelope icon in the
+  // Winlink User Detail table (see winlink_cell()) \u2014 opens/reuses the
+  // 'bpq-alt-webmail' window with the compose form pre-filled, instead of
+  // a mailto: link (which has no registered handler in this setup and
+  // silently did nothing).
+  const params = new URLSearchParams({{to: _wlcCall + '@winlink.org', subject: subj, body: body, type: 'P'}});
+  const href = {WEBMAIL_URL!r} + '#compose?' + params.toString();
+  window.open(href, 'bpq-alt-webmail');
 
   const stat = document.getElementById('wlc-status');
-  stat.innerHTML = '\\u2713 Opening Winlink\u2026 <span style="color:#94a3b8;font-weight:400">'
-                 + '(body also copied to clipboard as fallback)</span>';
+  stat.innerHTML = '\\u2713 Opening BPQ Alt Webmail\u2026';
   stat.style.color = '#8b5cf6';
 }}
 
@@ -2950,7 +3012,7 @@ function markWelcomed() {{
   if (!_wlcCall) return;
   localStorage.setItem('wlc-sent-' + _wlcCall, new Date().toISOString());
   const el = document.getElementById('wlc-' + _wlcCall);
-  if (el) el.innerHTML = `<span style="vertical-align:middle;cursor:default" title="Welcomed">${{_svgCheck}}</span>`;
+  if (el) el.innerHTML = _wlcIcon(true);
   document.getElementById('wlc-status').textContent = '\\u2713 Marked as sent';
   document.getElementById('wlc-status').style.color = '#22c55e';
   setTimeout(closeWelcome, 1200);
@@ -2959,9 +3021,105 @@ function markWelcomed() {{
 initWelcomeStatus();
 // ─────────────────────────────────────────────────────────────────────────────
 
-// Apply newest-first sort on Activity by Day, then apply Today filter
+// ── Settings modal ────────────────────────────────────────────────────────────
+async function openSettings() {{
+  const stat = document.getElementById('settings-status');
+  stat.textContent = '';
+  document.getElementById('settings-modal').style.display = 'flex';
+  try {{
+    const r = await fetch(API + '/api/settings');
+    if(!r.ok) throw new Error('server returned ' + r.status);
+    const d = await r.json();
+    const st = d.station || {{}}, qrz = d.qrz || {{}}, sysop = d.sysop || {{}}, notif = d.notifications || {{}};
+    for(const k of ['home_call','home_grid','home_lat','home_lng','op_call','location','log_dir'])
+      document.getElementById('set-' + k).value = st[k] ?? '';
+    document.getElementById('set-qrz-user').value = qrz.username || '';
+    document.getElementById('set-qrz-pass').placeholder = qrz.password_set ? '(unchanged)' : '';
+    document.getElementById('set-sysop-user').value = sysop.username || '';
+    document.getElementById('set-sysop-pass').placeholder = sysop.password_set ? '(unchanged)' : '';
+    document.getElementById('set-notif-enabled').checked = !!notif.enabled;
+    document.getElementById('set-smtp-host').value = notif.smtp_host || '';
+    document.getElementById('set-smtp-port').value = notif.smtp_port || '';
+    document.getElementById('set-smtp-user').value = notif.smtp_user || '';
+    document.getElementById('set-smtp-pass').placeholder = notif.smtp_pass_set ? '(unchanged)' : '';
+    document.getElementById('set-from-addr').value = notif.from_addr || '';
+    document.getElementById('set-email-to').value = notif.email_to || '';
+    document.getElementById('set-sms-to').value = notif.sms_to || '';
+    document.getElementById('set-alert-after').value = notif.alert_after_failures || '';
+  }} catch(e) {{
+    stat.textContent = '✗ Cannot reach server (http://127.0.0.1:5999) — open via refresh.bat';
+    stat.style.color = '#ef4444';
+  }}
+}}
+
+function closeSettings() {{
+  document.getElementById('settings-modal').style.display = 'none';
+}}
+
+async function saveSettings() {{
+  const stat = document.getElementById('settings-status');
+  stat.textContent = 'Saving…';
+  stat.style.color = '#94a3b8';
+  const v = id => document.getElementById(id).value.trim();
+  const body = {{
+    station: {{
+      home_call: v('set-home_call'), home_grid: v('set-home_grid'),
+      home_lat: v('set-home_lat'), home_lng: v('set-home_lng'),
+      op_call: v('set-op_call'), location: v('set-location'), log_dir: v('set-log_dir')
+    }},
+    qrz:   {{username: v('set-qrz-user'),   password: v('set-qrz-pass')}},
+    sysop: {{username: v('set-sysop-user'), password: v('set-sysop-pass')}},
+    notifications: {{
+      enabled: document.getElementById('set-notif-enabled').checked,
+      smtp_host: v('set-smtp-host'), smtp_port: v('set-smtp-port'),
+      smtp_user: v('set-smtp-user'), smtp_pass: v('set-smtp-pass'),
+      from_addr: v('set-from-addr'), email_to: v('set-email-to'),
+      sms_to: v('set-sms-to'), alert_after_failures: v('set-alert-after')
+    }}
+  }};
+  try {{
+    const r = await fetch(API + '/api/settings', {{
+      method: 'POST', headers: {{'Content-Type': 'application/json'}}, body: JSON.stringify(body)
+    }});
+    if(r.ok) {{
+      stat.textContent = '✓ Saved — rebuilding dashboard…';
+      stat.style.color = '#22c55e';
+      setTimeout(closeSettings, 1800);
+    }} else {{
+      let msg = '';
+      try {{ msg = (await r.json()).error || ''; }} catch(e) {{}}
+      stat.textContent = '✗ Save failed' + (msg ? ': ' + msg : '');
+      stat.style.color = '#ef4444';
+    }}
+  }} catch(e) {{
+    stat.textContent = '✗ Cannot reach server (http://127.0.0.1:5999) — open via refresh.bat';
+    stat.style.color = '#ef4444';
+  }}
+}}
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Apply newest-first sort on Activity by Day, then restore whatever date
+// range was active before this load (falls back to Today if none saved —
+// e.g. first-ever load, or a browser with localStorage disabled). This
+// keeps the selected range across the auto-reloads triggered by new log
+// data (see below) instead of always snapping back to Today.
 sortDaily(document.querySelector('#daily-table th.sort[data-col="0"]'));
-applyPreset('today');
+(function restoreDateFilter() {{
+  let state = null;
+  try {{ state = JSON.parse(localStorage.getItem('df-state')); }} catch(e) {{}}
+  if(state && state.preset === 'custom' && state.from && state.to) {{
+    document.getElementById('df-sel').value = 'custom';
+    document.getElementById('df-custom').classList.add('show');
+    document.getElementById('df-from').value = state.from;
+    document.getElementById('df-to').value = state.to;
+    filterByRange(state.from, state.to, false);
+  }} else if(state && state.preset && state.preset !== 'custom') {{
+    document.getElementById('df-sel').value = state.preset;
+    applyPreset(state.preset);
+  }} else {{
+    applyPreset('today');
+  }}
+}})();
 
 // ── Auto-reload when dashboard server detects new log data ───────────────────
 (function(){{
@@ -3251,7 +3409,7 @@ def classify_call(call: str, partners: set, users: set,
     """Classify a callsign into one of 6 buckets based on the SSID-stripped base.
 
     Order of precedence (first match wins):
-      self     — base in self_calls (your own callsigns: N4SFL, N8FLA, ...)
+      self     — base in self_calls (your own callsigns: HOME_CALL, OP_CALL, ...)
       rms      — base == 'RMS' (Winlink RMS pseudonym)
       system   — base in system_calls (SWITCH, etc.)
       partner  — base in partners (configured forwarding peer in /Mail/FWD)
@@ -3790,11 +3948,29 @@ def main():
     cfg_path   = script_dir / "bpq_dashboard.cfg"
     cfg_user, cfg_pass, cfg_token, cfg_manual_users = "", "", "", []
     cfg_sysop_user, cfg_sysop_pass = "", ""
+
+    cfg = configparser.ConfigParser()
+    if os.path.exists(cfg_path):
+        cfg.read(cfg_path)
+
+    # Station identity overrides — must run before cfg_self_calls' default
+    # below (that default reads HOME_CALL/OP_CALL), and before argparse
+    # builds its --logdir/--out defaults from LOG_DIR/OUT_FILE.
+    global LOG_DIR, OUT_FILE, HOME_CALL, HOME_GRID, HOME_LAT, HOME_LNG, OP_CALL, LOCATION
+    if cfg.has_section("station"):
+        st = cfg["station"]
+        HOME_CALL = st.get("home_call", fallback=HOME_CALL).upper()
+        HOME_GRID = st.get("home_grid", fallback=HOME_GRID)
+        HOME_LAT  = st.getfloat("home_lat", fallback=HOME_LAT)
+        HOME_LNG  = st.getfloat("home_lng", fallback=HOME_LNG)
+        OP_CALL   = st.get("op_call", fallback=OP_CALL).upper()
+        LOCATION  = st.get("location", fallback=LOCATION)
+        LOG_DIR   = st.get("log_dir", fallback=LOG_DIR)
+        OUT_FILE  = st.get("out_file", fallback=OUT_FILE)
+
     cfg_self_calls   = {HOME_CALL.upper(), OP_CALL.upper()}  # default: dashboard's own calls
     cfg_system_calls = {"SWITCH"}                             # default: known internal pseudonyms
     if os.path.exists(cfg_path):
-        cfg = configparser.ConfigParser()
-        cfg.read(cfg_path)
         cfg_user  = cfg.get("qrz", "username", fallback="")
         cfg_pass  = cfg.get("qrz", "password", fallback="")
         cfg_token = cfg.get("bpq", "token", fallback="")
@@ -3966,7 +4142,7 @@ def main():
 
     all_calls = sorted({
         strip_ssid(c) for c in list(s.bbs_callers) + list(s.gateway_users)
-        if not strip_ssid(c).startswith("N4SFL")
+        if not strip_ssid(c).startswith(HOME_CALL)
     })
     print(f"\nCallsigns to resolve: {len(all_calls)}")
     print(f"Grids from logs:      {len(s.grids)}")

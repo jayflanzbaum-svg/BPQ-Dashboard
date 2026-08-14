@@ -10,17 +10,18 @@ A Python script that parses BPQ32 packet radio log files and generates a standal
 | `dashboard_server.py` | Minimal HTTP server on port 5999 — serves HTML, handles email API, monitors BPQ32/Direwolf/VARA, full-stack restart endpoint |
 | `restart_node.ps1` | One-click full BPQ stack restart (kills + relaunches start-bpq-wt.bat), run detached by `/api/restart-node` |
 | `refresh.bat` | Windows one-click runner |
-| `bbs_users.txt` | Manual BBS user list with optional last-connect dates |
+| `bbs_users.txt.example` | Committed placeholder template — real `bbs_users.txt` is gitignored |
 
 ## Files that exist locally but are NOT in the repo (gitignored)
-- `bpq_dashboard.cfg` — QRZ credentials and BPQ32 token
+- `bpq_dashboard.cfg` — QRZ/sysop credentials, BPQ32 token, and `[station]` identity
+- `bbs_users.txt` — manual BBS user list with optional last-connect dates (real third-party operational data, purged from history — see `bbs_users.txt.example`)
 - `qrz_cache.json` — cached QRZ XML API results
 - `bpq_history.db` — SQLite history database
 - `N4SFL_Dashboard.html` — generated output
 
 ## Architecture of bpq_dashboard.py
 The script is one file. Key sections in order:
-1. **CONFIG constants** — callsign, grid, lat/lng, log dir, Outlook URL
+1. **CONFIG constants** — callsign, grid, lat/lng, log dir, Outlook URL. These are cfg-overridable: `main()` reads `[station]` from `bpq_dashboard.cfg` once at startup and overwrites the module globals before any parsing happens (falls back to these hardcoded values — Jason's own — if `[station]` is absent). `dashboard_server.py` has its own parallel `_load_station_cfg()` for the same section.
 2. **QRZClient class** — XML API session, lookup, cache
 3. **Stats class** — accumulates all parsed data across log files
 4. **Log parsers** — `parse_debug`, `parse_cms_access`, `parse_connect_log`, `parse_bbs_log`

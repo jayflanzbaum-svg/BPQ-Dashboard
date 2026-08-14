@@ -1,24 +1,38 @@
 # restart_node.ps1 — one-click full BPQ stack restart, triggered from the
-# dashboard (/api/restart-node). Mirrors Jason's manual recovery routine
-# EXACTLY, because that routine is known-good:
-#   1. BPQ32 Console > Window > Close All BPQ32 Programs
-#      (BPQ closes its own console/Mail/Chat and shuts down its VARA TNCs;
-#       the DisplayFusion trigger fires as usual and closes Direwolf,
-#       PinPoint, and anything else it normally handles)
-#   2. Close the Windows Terminal service-tab window (HAMLIB / OPENAI /
-#      SPOTS / SFLDIGI) — the one thing the DF trigger never closes
-#   3. Wait at human speed, then launch start-bpq-wt.bat
-# No automatic post-launch fix-ups: if something still comes up dead, the
-# dashboard's modem monitoring surfaces it (banner + email/SMS) just like
-# any other outage.
+# dashboard (/api/restart-node).
+#
+# Config-driven via the [restart] section of bpq_dashboard.cfg (see
+# bpq_dashboard.cfg.example) — every key is optional and falls back to a
+# generic default if the section/file/key is absent:
+#   start_script          -> path to launch (default below is Jason's own)
+#   close_processes       -> comma list of image names to close/kill
+#                            (default: bpq32/BPQMail/BPQChat/VARA/VARAFM/
+#                             direwolf/rigctld.exe)
+#   extra_helper_needles  -> comma list of extra command-line substrings to
+#                            match and kill (your own helper scripts/tabs
+#                            that aren't one of the processes above; default
+#                            none)
+#   displayfusion_profile -> DisplayFusion window-position-profile to reapply
+#                            after the restart (default: none — step skipped)
+#
+# Routine:
+#   1. BPQ32 Console > Window > Close All BPQ32 Programs (closes its own
+#      console/Mail/Chat and shuts down its VARA TNCs)
+#   2. Close any cmd/py/python process whose command line matches a
+#      close_processes name or an extra_helper_needles substring
+#   3. Wait at human speed, then launch start_script
+#   4. Verify and log — no automatic fix-ups; anything still down after
+#      this shows up via the dashboard's modem monitoring (banner +
+#      email/SMS) just like any other outage
+#   5. Optionally reapply a DisplayFusion window-position profile
 #
 # SAFETY: helper processes are matched by *command line*, never by bare
 # python.exe/cmd.exe image name — so this can never kill dashboard_server.py
 # (which is also python) or unrelated console windows.
 
 $ErrorActionPreference = 'SilentlyContinue'
-$LogFile  = Join-Path $PSScriptRoot 'bpq_restart.log'
-$StartBat = 'C:\Users\Jason\AppData\Roaming\BPQ32\start-bpq-wt.bat'
+$LogFile = Join-Path $PSScriptRoot 'bpq_restart.log'
+$CfgFile = Join-Path $PSScriptRoot 'bpq_dashboard.cfg'
 
 function Log($msg) {
     # Retry a few times — the log lives in a Dropbox folder and sync can hold
@@ -29,6 +43,46 @@ function Log($msg) {
         catch { Start-Sleep -Milliseconds 400 }
     }
 }
+
+function Read-Ini($path) {
+    # Minimal hand-rolled INI reader (PowerShell 5.1-safe, no Import-Module).
+    $ini = @{}
+    if (-not (Test-Path $path)) { return $ini }
+    $section = ''
+    foreach ($line in Get-Content $path) {
+        $l = $line.Trim()
+        if ($l -eq '' -or $l.StartsWith('#') -or $l.StartsWith(';')) { continue }
+        if ($l -match '^\[(.+)\]$') { $section = $matches[1]; $ini[$section] = @{}; continue }
+        if ($l -match '^([^=]+)=(.*)$') {
+            $k = $matches[1].Trim(); $v = $matches[2].Trim()
+            if ($section) { $ini[$section][$k] = $v }
+        }
+    }
+    return $ini
+}
+
+function Split-CommaList($s) {
+    if (-not $s) { return @() }
+    return ($s -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+}
+
+$cfg     = Read-Ini $CfgFile
+$restart = $cfg['restart']
+if (-not $restart) { $restart = @{} }
+
+$StartBat = if ($restart['start_script']) { $restart['start_script'] } `
+            else { 'C:\Users\Jason\AppData\Roaming\BPQ32\start-bpq-wt.bat' }
+
+$CloseImages = Split-CommaList $restart['close_processes']
+if (-not $CloseImages) {
+    $CloseImages = @('bpq32.exe', 'BPQMail.exe', 'BPQChat.exe',
+                      'VARA.exe', 'VARAFM.exe', 'direwolf.exe', 'rigctld.exe')
+}
+$CloseNames = $CloseImages | ForEach-Object { $_ -replace '\.exe$', '' }
+
+$needles = @('direwolf') + (Split-CommaList $restart['extra_helper_needles'])
+
+$dfProfile = $restart['displayfusion_profile']
 
 Add-Type @"
 using System;
@@ -78,7 +132,7 @@ if ($bpq) {
 }
 if (-not $closedViaMenu) {
     Log 'BPQ32 menu not found - falling back to graceful window closes'
-    foreach ($name in 'bpq32', 'BPQMail', 'BPQChat') {
+    foreach ($name in $CloseNames) {
         Get-Process -Name $name | ForEach-Object {
             Log "closing $($_.ProcessName) (pid $($_.Id)) gracefully"
             $_.CloseMainWindow() | Out-Null
@@ -86,16 +140,15 @@ if (-not $closedViaMenu) {
     }
 }
 
-# Give BPQ up to 25s to shut everything down (console, Mail, Chat, VARA TNCs)
-# and let the DisplayFusion trigger do its usual cleanup.
+# Give the stack up to 25s to shut everything down (console, Mail, Chat, VARA
+# TNCs) and let any window-manager cleanup trigger (e.g. DisplayFusion) run.
 foreach ($wait in 1..25) {
     Start-Sleep -Seconds 1
-    if (-not (Get-Process -Name bpq32, BPQMail, BPQChat, VARA, VARAFM)) { break }
+    if (-not (Get-Process -Name $CloseNames)) { break }
 }
 
 # Force-kill any stragglers so the relaunch starts from a clean slate.
-foreach ($img in 'bpq32.exe', 'BPQMail.exe', 'BPQChat.exe',
-                 'VARA.exe', 'VARAFM.exe', 'direwolf.exe', 'rigctld.exe') {
+foreach ($img in $CloseImages) {
     $found = tasklist /FI "IMAGENAME eq $img" /NH 2>$null | Select-String $img
     if ($found) {
         Log "straggler: force-killing $img"
@@ -103,44 +156,42 @@ foreach ($img in 'bpq32.exe', 'BPQMail.exe', 'BPQChat.exe',
     }
 }
 
-# ── 2. Close the WT service-tab window (the one DF never closes) ─────────────
-# Killing each tab's host process closes its tab; the window goes away when
-# its last tab dies. Also catches any orphaned Direwolf console windows.
-$needles = @('direwolf', 'tab_hamlib.bat', 'tab_openai.bat', 'tab_spots.bat',
-             'tab_wx.bat', 'bpq_wx.py', 'wxloop', 'openai_bpq_app.py',
-             'bpq_spots.py', 'daily_grib.py')
+# ── 2. Close matching helper-script windows ───────────────────────────────────
+# Killing each helper's host process closes its console/tab. Matched against
+# the FULL COMMAND LINE (never bare image name), so this can never kill
+# dashboard_server.py (also python) or an unrelated console window.
 Get-CimInstance Win32_Process |
     Where-Object { $_.Name -in @('cmd.exe', 'py.exe', 'python.exe', 'pythonw.exe') -and $_.CommandLine } |
     ForEach-Object {
         $cl = $_.CommandLine.ToLower()
         foreach ($n in $needles) {
             if ($cl.Contains($n)) {
-                Log "closing service tab: $($_.Name) (pid $($_.ProcessId)) [matched '$n']"
+                Log "closing helper: $($_.Name) (pid $($_.ProcessId)) [matched '$n']"
                 Stop-Process -Id $_.ProcessId -Force
                 break
             }
         }
     }
 
-# ── 3. Human-speed pause, then launch the BAT ─────────────────────────────────
+# ── 3. Human-speed pause, then launch the start script ────────────────────────
 Start-Sleep -Seconds 30
 Log "relaunching $StartBat"
 Start-Process -FilePath $StartBat -WorkingDirectory (Split-Path $StartBat)
 
 # ── 4. Verify and log — no automatic fix-ups ──────────────────────────────────
-# The bat needs ~25s to launch everything (8s Direwolf head start + console +
-# Mail/Chat + WT tabs). Anything still down after that shows up on the
-# dashboard via the modem monitor, exactly like any other outage.
+# The start script needs time to launch everything back up. Anything still
+# down after this shows up on the dashboard via the modem monitor, exactly
+# like any other outage.
 Start-Sleep -Seconds 75
-$status = foreach ($p in 'bpq32', 'BPQMail', 'BPQChat', 'VARA', 'VARAFM', 'direwolf', 'rigctld') {
+$status = foreach ($p in $CloseNames) {
     if (Get-Process -Name $p) { "$p=up" } else { "$p=DOWN" }
 }
 Log ("final state: " + ($status -join ' '))
 
-# ── 5. Snap every window into Jason's saved layout (the DF "1" button) ───────
+# ── 5. Optionally reapply a DisplayFusion window-position profile ────────────
 $dfCmd = 'C:\Program Files\DisplayFusion\DisplayFusionCommand.exe'
-if (Test-Path $dfCmd) {
-    & $dfCmd -windowpositionprofileload 'BPQ32'
-    Log "applied DisplayFusion window position profile 'BPQ32'"
+if ($dfProfile -and (Test-Path $dfCmd)) {
+    & $dfCmd -windowpositionprofileload $dfProfile
+    Log "applied DisplayFusion window position profile '$dfProfile'"
 }
 Log '=== Restart script complete ==='
