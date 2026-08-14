@@ -14,8 +14,8 @@
 #   [sysop]          -> no live partner/user list fetch from BPQ32 web
 #   [classification] -> defaults are used (HOME_CALL/OP_CALL as self, SWITCH as system)
 #   [notifications]  -> no email/SMS alerts on outage transitions
-#   [restart]        -> full-stack restart uses generic BPQ32/VARA/Direwolf process
-#                       names only, and skips the DisplayFusion step
+#   [restart]        -> full-stack restart uses each platform's generic process
+#                       list only, and skips the DisplayFusion step (Windows)
 #   [modem:*]        -> no per-modem (Direwolf/VARA) liveness monitoring
 
 
@@ -142,33 +142,42 @@ alert_after_failures = 3
 
 # ---------------------------------------------------------------------------
 # One-click full-stack restart, triggered from the dashboard's "Restart Node"
-# button (/api/restart-node -> restart_node.ps1). All keys optional — the
-# script falls back to a generic BPQ32/VARA/Direwolf/rigctld process list and
-# skips DisplayFusion entirely if this section (or a key in it) is absent.
+# button (/api/restart-node). dashboard_server.py picks restart_node.ps1 on
+# Windows or restart_node.sh on Linux/Mac automatically — this same [restart]
+# section drives both. All keys optional — each script falls back to its own
+# generic process list if this section (or a key in it) is absent.
 # ---------------------------------------------------------------------------
 [restart]
-# Full path to the .bat/.cmd/.ps1 that launches your BPQ32 stack (console,
-# Mail, Chat, VARA, Direwolf, etc). Required for the restart button to do
-# anything beyond closing processes.
+# Path to the script/command that launches your BPQ32/LinBPQ stack (console,
+# Mail, Chat, VARA, Direwolf, etc. on Windows; your own launch script on
+# Linux — there's no universal equivalent of start-bpq-wt.bat there, so
+# restart_node.sh does nothing at this step until you set this). Required
+# for the restart button to do anything beyond closing processes.
 start_script =
 
-# Comma-separated image names to gracefully close / force-kill before
-# relaunching. Default covers the common BPQ32 companion apps — most people
-# don't need to change this.
-close_processes = bpq32.exe,BPQMail.exe,BPQChat.exe,VARA.exe,VARAFM.exe,direwolf.exe,rigctld.exe
+# Comma-separated process names to gracefully close / force-kill before
+# relaunching.
+#   Windows default: bpq32.exe,BPQMail.exe,BPQChat.exe,VARA.exe,VARAFM.exe,direwolf.exe,rigctld.exe
+#   Linux default:    linbpq,direwolf,rigctld
+# Most people don't need to change this. A trailing .exe is stripped
+# automatically on Linux, so the same value works on either platform if you
+# want to share one bpq_dashboard.cfg.
+close_processes =
 
 # Comma-separated substrings matched against the FULL COMMAND LINE (never
-# bare image name, so this can never kill dashboard_server.py) of any
-# cmd.exe/py.exe/python.exe/pythonw.exe process — use this for your own
-# helper scripts/console tabs that start_script doesn't already close
-# (e.g. a custom weather-bulletin loop, a spotting script, anything you
-# launch alongside BPQ32 that isn't one of the processes above).
+# bare image/process name, so this can never kill dashboard_server.py) —
+# use this for your own helper scripts/console tabs that start_script
+# doesn't already close (e.g. a custom weather-bulletin loop, a spotting
+# script, anything you launch alongside the BPQ stack that isn't one of the
+# processes above). On Windows this is matched within cmd.exe/py.exe/
+# python.exe/pythonw.exe processes; on Linux against any process.
 extra_helper_needles =
 
-# Optional: a DisplayFusion window-position-profile name to reapply after
-# the restart (via DisplayFusionCommand.exe -windowpositionprofileload).
-# Leave blank if you don't use DisplayFusion — the step is skipped entirely
-# (and already no-ops if DisplayFusion isn't installed).
+# Optional, Windows only: a DisplayFusion window-position-profile name to
+# reapply after the restart (via DisplayFusionCommand.exe
+# -windowpositionprofileload). Leave blank if you don't use DisplayFusion —
+# the step is skipped entirely (and already no-ops if DisplayFusion isn't
+# installed). Ignored by restart_node.sh on Linux/Mac; there's no equivalent.
 displayfusion_profile =
 
 

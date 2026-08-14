@@ -8,7 +8,8 @@ A Python script that parses BPQ32 packet radio log files and generates a standal
 |---|---|
 | `bpq_dashboard.py` | Main script — all parsing, geo lookup, HTML generation |
 | `dashboard_server.py` | Minimal HTTP server on port 5999 — serves HTML, handles email API, monitors BPQ32/Direwolf/VARA, full-stack restart endpoint |
-| `restart_node.ps1` | One-click full BPQ stack restart (kills + relaunches start-bpq-wt.bat), run detached by `/api/restart-node` |
+| `restart_node.ps1` | Windows one-click full BPQ stack restart, run detached by `/api/restart-node` |
+| `restart_node.sh` | Linux/Mac counterpart — same `[restart]` cfg, `pgrep`/`pkill` instead of Windows process APIs |
 | `refresh.bat` | Windows one-click runner |
 | `bbs_users.txt.example` | Committed placeholder template — real `bbs_users.txt` is gitignored |
 

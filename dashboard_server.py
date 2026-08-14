@@ -20,25 +20,30 @@ try:
 except Exception:
     pass
 
-# Some launch contexts (e.g. dev tools) set this Windows security variable,
-# which stops cmd.exe from resolving bare exe names from the current
-# directory. start-bpq-wt.bat and the LAUNCH tab bats rely on exactly that
-# (bare `direwolf.exe` / `rigctld` after a cd), so scrub it here — otherwise
-# every child launched by this server silently fails with 'not recognized'.
-os.environ.pop("NoDefaultCurrentDirectoryInExePath", None)
+IS_WINDOWS = sys.platform.startswith("win")
 
-# Same idea for PATH: a dev-tool parent may prepend Unix lookalikes (GNU
-# timeout/find from Git's usr/bin), which hijack cmd builtins the bats rely
-# on (`timeout /t 60` → GNU timeout → "invalid time interval '/t'" → the WX
-# loop spins). Prepend the standard Windows dirs so the real tools always win
-# in every child this server launches.
-_sysroot = os.environ.get("SystemRoot", r"C:\Windows")
-os.environ["PATH"] = ";".join([
-    os.path.join(_sysroot, "System32"),
-    _sysroot,
-    os.path.join(_sysroot, "System32", "Wbem"),
-    os.path.join(_sysroot, "System32", "WindowsPowerShell", "v1.0"),
-]) + ";" + os.environ.get("PATH", "")
+if IS_WINDOWS:
+    # Some launch contexts (e.g. dev tools) set this Windows security variable,
+    # which stops cmd.exe from resolving bare exe names from the current
+    # directory. start-bpq-wt.bat and the LAUNCH tab bats rely on exactly that
+    # (bare `direwolf.exe` / `rigctld` after a cd), so scrub it here — otherwise
+    # every child launched by this server silently fails with 'not recognized'.
+    os.environ.pop("NoDefaultCurrentDirectoryInExePath", None)
+
+    # Same idea for PATH: a dev-tool parent may prepend Unix lookalikes (GNU
+    # timeout/find from Git's usr/bin), which hijack cmd builtins the bats rely
+    # on (`timeout /t 60` → GNU timeout → "invalid time interval '/t'" → the WX
+    # loop spins). Prepend the standard Windows dirs so the real tools always win
+    # in every child this server launches. Windows-only: on Linux/Mac, PATH is
+    # colon-separated and these Windows dirs don't exist — this block must not
+    # run there, or it corrupts PATH for every subprocess this server launches.
+    _sysroot = os.environ.get("SystemRoot", r"C:\Windows")
+    os.environ["PATH"] = ";".join([
+        os.path.join(_sysroot, "System32"),
+        _sysroot,
+        os.path.join(_sysroot, "System32", "Wbem"),
+        os.path.join(_sysroot, "System32", "WindowsPowerShell", "v1.0"),
+    ]) + ";" + os.environ.get("PATH", "")
 
 SCRIPT_DIR = Path(__file__).parent
 DB_FILE    = SCRIPT_DIR / "bpq_history.db"
@@ -98,7 +103,7 @@ _modems = []   # list of {name, type, host, port, exe, config, log, autorestart}
 # BPQ32 stack (console, Mail, Chat, VARA, Direwolf, Hamlib, helper tabs) and
 # relaunches start-bpq-wt.bat in the correct order. Detached so it survives
 # regardless of what happens to this server's console.
-RESTART_SCRIPT        = SCRIPT_DIR / "restart_node.ps1"
+RESTART_SCRIPT        = SCRIPT_DIR / ("restart_node.ps1" if IS_WINDOWS else "restart_node.sh")
 RESTART_MAINTENANCE_S = 300   # suppress outage/modem alerts while the restart settles
 
 # ─── Alert pause (operator-initiated) ─────────────────────────────────────────
@@ -581,7 +586,8 @@ def _probe_modem_proc(m):
     "attaching", and the disconnect as that client "going away". Probing the
     port therefore steals/juggles Direwolf's limited KISS client slots and
     eventually knocks BPQ32's own attachment loose — which only recovers with a
-    full BPQ32 reboot. Instead, ask Windows whether the process is alive.
+    full BPQ32 reboot. Instead, ask the OS whether the process is alive
+    (Get-CimInstance/tasklist on Windows, pgrep on Linux/Mac).
 
     When a config path is set we match it (by basename) on the process command
     line so multiple Direwolf instances are told apart; otherwise we fall back
@@ -591,18 +597,28 @@ def _probe_modem_proc(m):
     timeout = MODEM_PROBE_TIMEOUT + 8
     config  = (m.get("config") or "").strip()
     try:
-        if config:
-            needle = os.path.basename(config).lower()
-            ps = ("Get-CimInstance Win32_Process -Filter \"Name='direwolf.exe'\" "
-                  "| Select-Object -ExpandProperty CommandLine")
+        if IS_WINDOWS:
+            if config:
+                needle = os.path.basename(config).lower()
+                ps = ("Get-CimInstance Win32_Process -Filter \"Name='direwolf.exe'\" "
+                      "| Select-Object -ExpandProperty CommandLine")
+                out = subprocess.run(
+                    ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                    capture_output=True, text=True, timeout=timeout)
+                return needle in (out.stdout or "").lower()
             out = subprocess.run(
-                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                ["tasklist", "/FI", "IMAGENAME eq direwolf.exe", "/NH"],
                 capture_output=True, text=True, timeout=timeout)
-            return needle in (out.stdout or "").lower()
-        out = subprocess.run(
-            ["tasklist", "/FI", "IMAGENAME eq direwolf.exe", "/NH"],
-            capture_output=True, text=True, timeout=timeout)
-        return "direwolf.exe" in (out.stdout or "").lower()
+            return "direwolf.exe" in (out.stdout or "").lower()
+        else:
+            if config:
+                needle = os.path.basename(config).lower()
+                out = subprocess.run(["pgrep", "-af", "direwolf"],
+                                      capture_output=True, text=True, timeout=timeout)
+                return needle in (out.stdout or "").lower()
+            out = subprocess.run(["pgrep", "-x", "direwolf"],
+                                  capture_output=True, text=True, timeout=timeout)
+            return out.returncode == 0
     except Exception as e:
         _log_modem(m.get("name", "?"), f"probe error (treating as up): {e}")
         return True
@@ -660,7 +676,8 @@ def _probe_vara(m):
 
 
 def _restart_modem(m):
-    """Relaunch Direwolf for this modem's config in its own console window.
+    """Relaunch Direwolf for this modem's config — in its own console window
+    on Windows, detached (own session, output discarded) on Linux/Mac.
     Returns (ok, error_msg). NOTE: we do not kill a pre-existing instance —
     the observed failure is Direwolf *exiting*, so the port is closed because
     the process is already gone. If a hung instance ever held the soundcard,
@@ -672,9 +689,16 @@ def _restart_modem(m):
     if not exe or not config:
         return (False, "exe/config not set in cfg")
     try:
-        subprocess.Popen([exe, "-c", config],
-                         cwd=(os.path.dirname(exe) or None),
-                         creationflags=subprocess.CREATE_NEW_CONSOLE)
+        if IS_WINDOWS:
+            subprocess.Popen([exe, "-c", config],
+                             cwd=(os.path.dirname(exe) or None),
+                             creationflags=subprocess.CREATE_NEW_CONSOLE)
+        else:
+            subprocess.Popen([exe, "-c", config],
+                             cwd=(os.path.dirname(exe) or None),
+                             start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             stdin=subprocess.DEVNULL)
         return (True, "")
     except Exception as e:
         return (False, f"{type(e).__name__}: {e}")
@@ -1162,19 +1186,29 @@ class Handler(BaseHTTPRequestHandler):
                         st["restart_failed"]   = False
                         st["restart_attempts"] = 0
                     _persist_node_state()
-                # CREATE_NO_WINDOW (not DETACHED_PROCESS): PowerShell is a
-                # console app and dies instantly with no console at all; a
-                # hidden console keeps it alive and independent of this server.
                 # stdout/stderr go to a launcher log so failures are visible.
                 _launcher_log = open(SCRIPT_DIR / "bpq_restart_launcher.log", "a")
-                subprocess.Popen(
-                    ["powershell", "-NoProfile", "-NonInteractive",
-                     "-ExecutionPolicy", "Bypass", "-File", str(RESTART_SCRIPT)],
-                    stdin=subprocess.DEVNULL, stdout=_launcher_log,
-                    stderr=subprocess.STDOUT,
-                    creationflags=(subprocess.CREATE_NO_WINDOW
-                                   | subprocess.CREATE_NEW_PROCESS_GROUP),
-                    close_fds=True)
+                if IS_WINDOWS:
+                    # CREATE_NO_WINDOW (not DETACHED_PROCESS): PowerShell is a
+                    # console app and dies instantly with no console at all; a
+                    # hidden console keeps it alive and independent of this server.
+                    subprocess.Popen(
+                        ["powershell", "-NoProfile", "-NonInteractive",
+                         "-ExecutionPolicy", "Bypass", "-File", str(RESTART_SCRIPT)],
+                        stdin=subprocess.DEVNULL, stdout=_launcher_log,
+                        stderr=subprocess.STDOUT,
+                        creationflags=(subprocess.CREATE_NO_WINDOW
+                                       | subprocess.CREATE_NEW_PROCESS_GROUP),
+                        close_fds=True)
+                else:
+                    # start_new_session detaches it into its own process group,
+                    # same intent as CREATE_NEW_PROCESS_GROUP above — it survives
+                    # regardless of what happens to this server.
+                    subprocess.Popen(
+                        ["bash", str(RESTART_SCRIPT)],
+                        stdin=subprocess.DEVNULL, stdout=_launcher_log,
+                        stderr=subprocess.STDOUT,
+                        start_new_session=True, close_fds=True)
                 _log_reachability("manual full-stack restart triggered from dashboard")
                 _log_modem("stack", "manual full-stack restart triggered from dashboard")
                 print("  Full-stack restart triggered from dashboard")

@@ -21,13 +21,28 @@ Parses BPQ32 log files, fetches live data from the BPQ32 web interface, and gene
 - **Light + dark mode** — toggle in the header
 - **In-dashboard Settings page** — configure station identity, QRZ/sysop credentials, and outage notifications without editing any files
 - **Modem monitoring** — optional per-modem (Direwolf/VARA) liveness checks and auto-restart, configured in `bpq_dashboard.cfg`
-- **One-click full-stack restart** — config-driven; works with any BPQ32 stack, DisplayFusion optional
+- **One-click full-stack restart** — config-driven; works with any BPQ32/LinBPQ stack, DisplayFusion optional
+- **Cross-platform** — Windows or Linux/Mac, auto-detected
 
 ## Requirements
 
 - BPQ32 (Windows) or LinBPQ (Linux/Raspberry Pi) with `HTTPPORT=8010`
 - Python 3.9+
 - No external Python packages — standard library only
+- Linux/Mac only: `pgrep`/`pkill`/`ps` (standard on any Linux distro; installed by default on macOS)
+
+### Windows vs. Linux/Mac — what's the same, what differs
+
+The dashboard, history database, notifications, and Settings page work identically on both. `dashboard_server.py` auto-detects the OS at startup and picks the matching implementation for two features:
+
+| Feature | Windows | Linux/Mac |
+|---|---|---|
+| Direwolf liveness probe | `tasklist`/PowerShell process check | `pgrep` |
+| Modem auto-restart | launched in a new console window | launched detached, output discarded |
+| Full-stack restart script | `restart_node.ps1` | `restart_node.sh` |
+| DisplayFusion window-profile reload | optional, config-driven | not applicable — skipped |
+
+Both restart scripts read the same `[restart]` section of `bpq_dashboard.cfg`. The Linux/Mac path (`restart_node.sh`, `pgrep`-based probing) hasn't been run against a real BPQ32/LinBPQ machine yet — it's been syntax-checked and unit-tested against a throwaway config, but treat it as new until confirmed on real hardware.
 
 ## Quick start
 
@@ -49,7 +64,8 @@ The dashboard opens automatically in your browser at `http://127.0.0.1:5999`.
 |---|---|
 | `bpq_dashboard.py` | Main script — parses logs, resolves locations, generates HTML |
 | `dashboard_server.py` | Local HTTP server — serves the dashboard, Settings API, and monitoring |
-| `restart_node.ps1` | Config-driven one-click full-stack restart, run detached by `/api/restart-node` |
+| `restart_node.ps1` | Windows: config-driven one-click full-stack restart, run detached by `/api/restart-node` |
+| `restart_node.sh` | Linux/Mac: same, via `pgrep`/`pkill` instead of Windows process APIs |
 | `refresh.bat` | Windows one-click refresh — runs the script and opens the browser |
 | `bpq_dashboard.cfg.example` | Committed config template — copy to `bpq_dashboard.cfg` and fill in |
 | `bpq_dashboard.cfg` | Your credentials/station config — gitignored, created on first run |
