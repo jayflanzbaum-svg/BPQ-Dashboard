@@ -67,13 +67,15 @@ LOCATION  = "Delray Beach, FL"
 
 ## bbs_users.txt format
 
-One callsign per line, optional last-connect date:
+Copy `bbs_users.txt.example` to `bbs_users.txt` (gitignored — it's your own
+users' data) and fill in your own callsigns. One callsign per line, optional
+last-connect date:
 ```
 # Manual BBS user list
-KB9PVH  02-Dec 06:11Z
-KO4TZK  31-Dec 05:47Z
-KR4HNY  09-Feb 21:01Z
-K1AJD
+K0ABC   02-Dec 06:11Z
+W1XYZ   31-Dec 05:47Z
+N9TEST  09-Feb 21:01Z
+KD5DEMO
 ```
 
 ## How it works

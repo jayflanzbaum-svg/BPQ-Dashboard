@@ -1,6 +1,9 @@
 # Credentials and local config
 bpq_dashboard.cfg
 welcome_template.txt
+
+# Real BBS user list (contains real callsigns/connect times of other operators)
+bbs_users.txt
 qrz_cache.json
 bpq_lists_cache.json
 bpq_lists_fetch.log

@@ -1,0 +1,13 @@
+# Manual BBS user list — one callsign per line, optional last-connect date.
+#
+# Copy this file to bbs_users.txt (no .example) and fill in your own users.
+# The real bbs_users.txt is gitignored — it's for callsigns from YOUR BBS
+# that haven't shown up in the parsed logs yet (see [bbs_users] in
+# bpq_dashboard.cfg.example for an alternative comma-separated way to do
+# the same thing).
+#
+# Format: CALL  DD-Mon HH:MMZ   (date/time is optional)
+K0ABC   02-Dec 06:11Z
+W1XYZ   31-Dec 05:47Z
+N9TEST  09-Feb 21:01Z
+KD5DEMO
