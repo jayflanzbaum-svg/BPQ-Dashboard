@@ -21,6 +21,10 @@ except Exception:
     pass
 
 IS_WINDOWS = sys.platform.startswith("win")
+# Console children spawned from this server must not pop a window: the server
+# is usually orphaned from its launching console, so any console child would
+# allocate its own visible window and steal focus. Windows-only flag.
+_NO_WINDOW = subprocess.CREATE_NO_WINDOW if IS_WINDOWS else 0
 
 if IS_WINDOWS:
     # Some launch contexts (e.g. dev tools) set this Windows security variable,
@@ -86,6 +90,8 @@ _node_state = {
     "modems":                 {},    # name -> per-modem state (see _modem_state_default)
     "maintenance_until":      None,  # ISO ts — alerts suppressed until then (manual restart)
     "alerts_paused_until":    None,  # ISO ts — alerts suppressed until then (operator pause)
+    "stack_stopped_at":       None,  # ISO ts — set while the operator has deliberately
+                                     # shut the BPQ stack down from the dashboard
 }
 _node_state_lock = threading.Lock()
 _notify_cfg      = {}     # populated at startup from [notifications] in cfg
@@ -105,13 +111,16 @@ _modems = []   # list of {name, type, host, port, exe, config, log, autorestart}
 # regardless of what happens to this server's console.
 RESTART_SCRIPT        = SCRIPT_DIR / ("restart_node.ps1" if IS_WINDOWS else "restart_node.sh")
 RESTART_MAINTENANCE_S = 300   # suppress outage/modem alerts while the restart settles
+STACK_STOP_SETTLE_S   = 90    # grace period after a shutdown before a successful
+                              # probe is taken to mean "someone started it again"
+                              # (the stack takes up to ~30s to actually close)
 
 # ─── Alert pause (operator-initiated) ─────────────────────────────────────────
 # "Pause Alerts" button on the dashboard: lets the operator silence email/SMS
 # outage and modem alerts before deliberately powering the station off, without
 # turning off monitoring itself. Auto-expires so a forgotten pause can't
 # silence alerts forever.
-ALERTS_PAUSE_HOURS = 24
+ALERTS_PAUSE_HOURS = 1
 
 
 def _ts_now_iso():
@@ -214,6 +223,17 @@ def _alerts_paused():
         return datetime.now() < datetime.fromisoformat(au)
     except Exception:
         return False
+
+
+def _stack_stopped():
+    """True while the operator has deliberately shut the BPQ stack down from
+    the dashboard (Stack > Shut Down). Caller must hold _node_state_lock.
+
+    The node being unreachable is then expected, so outage and modem alerts
+    stay suppressed — unlike the pause and maintenance windows this has NO
+    auto-expiry, because a stack that was switched off stays off until someone
+    switches it back on. Cleared by /api/restart-node in start/restart mode."""
+    return bool(_node_state.get("stack_stopped_at"))
 
 
 def liveness_probe():
@@ -441,6 +461,22 @@ def _apply_probe_result(reachable):
         if reachable:
             _node_state["consecutive_failures"] = 0
             _node_state["last_success"]         = _ts_now_iso()
+            # BPQ answering again clears a deliberate shutdown, however it was
+            # started — dashboard button, the start script, or by hand on the
+            # BPQ machine. Without this, a manual start would leave alerts
+            # suppressed and the "shut down" banner up indefinitely.
+            if _node_state.get("stack_stopped_at"):
+                try:
+                    _stopped_age = (datetime.now() - datetime.fromisoformat(
+                        _node_state["stack_stopped_at"])).total_seconds()
+                except Exception:
+                    _stopped_age = STACK_STOP_SETTLE_S + 1
+                # Inside the grace period BPQ is simply still closing — only a
+                # probe after it counts as the stack genuinely being back.
+                if _stopped_age > STACK_STOP_SETTLE_S:
+                    _node_state["stack_stopped_at"] = None
+                    _log_reachability("stack is back up — clearing operator shutdown flag")
+                    need_rebuild = True
             was_down = (prev is False) or _node_state.get("notified_down")
             downtime_start = _node_state.get("downtime_start")
             _node_state["downtime_start"] = None
@@ -476,7 +512,8 @@ def _apply_probe_result(reachable):
             if (_node_state["consecutive_failures"] >= threshold
                     and not _node_state["notified_down"]
                     and not _in_maintenance()
-                    and not _alerts_paused()):
+                    and not _alerts_paused()
+                    and not _stack_stopped()):
                 fired_outage = True
         # The unreachable banner is baked into the static HTML at build time,
         # and the log-watcher can't fire during an outage (no new log lines).
@@ -604,11 +641,13 @@ def _probe_modem_proc(m):
                       "| Select-Object -ExpandProperty CommandLine")
                 out = subprocess.run(
                     ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
-                    capture_output=True, text=True, timeout=timeout)
+                    capture_output=True, text=True, timeout=timeout,
+                    creationflags=_NO_WINDOW)
                 return needle in (out.stdout or "").lower()
             out = subprocess.run(
                 ["tasklist", "/FI", "IMAGENAME eq direwolf.exe", "/NH"],
-                capture_output=True, text=True, timeout=timeout)
+                capture_output=True, text=True, timeout=timeout,
+                creationflags=_NO_WINDOW)
             return "direwolf.exe" in (out.stdout or "").lower()
         else:
             if config:
@@ -778,7 +817,7 @@ def _apply_modem_result(m):
         prev = st["running"]
         st["type"]       = mtype   # persisted so build_html can render type-aware UI
         st["last_probe"] = now_iso
-        maint = _in_maintenance() or _alerts_paused()
+        maint = _in_maintenance() or _alerts_paused() or _stack_stopped()
         if up:
             st["consecutive_failures"] = 0
             st["last_up"]  = now_iso
@@ -884,7 +923,8 @@ def _trigger_rebuild():
         r = subprocess.run(
             [sys.executable, str(SCRIPT_DIR / "bpq_dashboard.py")],
             cwd=str(SCRIPT_DIR),
-            capture_output=True, text=True, timeout=300)
+            capture_output=True, text=True, timeout=300,
+            creationflags=_NO_WINDOW)
         if r.returncode == 0:
             _last_refresh_ts = time.time()
             print(f"  Manual rebuild done at {time.strftime('%H:%M:%S')}")
@@ -912,7 +952,8 @@ def _watcher(log_dir):
                     r = subprocess.run(
                         [sys.executable, str(SCRIPT_DIR / "bpq_dashboard.py")],
                         cwd=str(SCRIPT_DIR),
-                        capture_output=True, text=True, timeout=300)
+                        capture_output=True, text=True, timeout=300,
+                        creationflags=_NO_WINDOW)
                     if r.returncode == 0:
                         _last_refresh_ts = time.time()
                         print(f"  Dashboard refreshed at {time.strftime('%H:%M:%S')}")
@@ -947,6 +988,59 @@ def db_delete_email(call):
     conn = sqlite3.connect(str(DB_FILE))
     conn.execute("DELETE FROM emails WHERE call=?", (call.upper().strip(),))
     conn.commit(); conn.close()
+
+
+# ── Winlink welcome-message "sent" ledger ────────────────────────────────────
+# Which gateway users have already been sent the welcome message. This used to
+# live in the browser's localStorage, which meant the record was lost the
+# moment the dashboard was opened from a different machine or browser profile.
+# It now lives in the same SQLite DB as the email overrides, so it survives
+# machine moves and is shared by every browser that talks to this server.
+_WELCOMED_DDL = "CREATE TABLE IF NOT EXISTS welcomed(call TEXT PRIMARY KEY, sent_at TEXT DEFAULT '')"
+
+def db_get_welcomed():
+    """{CALL: iso8601-timestamp} for every station marked as welcomed."""
+    if not DB_FILE.exists(): return {}
+    try:
+        conn = sqlite3.connect(str(DB_FILE))
+        conn.execute(_WELCOMED_DDL)
+        rows = conn.execute("SELECT call, sent_at FROM welcomed").fetchall()
+        conn.close()
+        return {r[0]: (r[1] or "") for r in rows}
+    except Exception: return {}
+
+def db_set_welcomed(call, sent_at=None):
+    conn = sqlite3.connect(str(DB_FILE))
+    conn.execute(_WELCOMED_DDL)
+    conn.execute("INSERT INTO welcomed(call,sent_at) VALUES(?,?) "
+                 "ON CONFLICT(call) DO UPDATE SET sent_at=excluded.sent_at",
+                 (call.upper().strip(), sent_at or _ts_now_iso()))
+    conn.commit(); conn.close()
+
+def db_clear_welcomed(call):
+    if not DB_FILE.exists(): return
+    conn = sqlite3.connect(str(DB_FILE))
+    conn.execute(_WELCOMED_DDL)
+    conn.execute("DELETE FROM welcomed WHERE call=?", (call.upper().strip(),))
+    conn.commit(); conn.close()
+
+def db_merge_welcomed(entries):
+    """Bulk import (used by the one-time localStorage migration). Never
+    overwrites an existing row - the earliest known send date wins, and a
+    stale browser can't resurrect an entry the sysop deliberately cleared
+    on the server... but it CAN add calls the server has never seen."""
+    if not entries: return 0
+    conn = sqlite3.connect(str(DB_FILE))
+    conn.execute(_WELCOMED_DDL)
+    added = 0
+    for call, ts in entries.items():
+        call = (call or "").upper().strip()
+        if not call: continue
+        cur = conn.execute("INSERT OR IGNORE INTO welcomed(call,sent_at) VALUES(?,?)",
+                           (call, ts or _ts_now_iso()))
+        added += cur.rowcount or 0
+    conn.commit(); conn.close()
+    return added
 
 
 def _read_welcome_template():
@@ -1081,6 +1175,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, json.dumps({"ok": True, "port": PORT}).encode())
         elif path == "/api/welcome-template":
             self._send(200, json.dumps({"text": _read_welcome_template()}).encode())
+        elif path == "/api/welcomed":
+            self._send(200, json.dumps(db_get_welcomed()).encode())
         elif path == "/api/settings":
             self._send(200, json.dumps(_read_settings_masked()).encode())
         else:
@@ -1166,14 +1262,28 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._send(500, json.dumps({"error": str(e)}).encode())
         elif path == "/api/restart-node":
-            # One-click full-stack restart. Launches restart_node.ps1 DETACHED:
-            # it gracefully closes BPQMail/BPQChat/BPQ32, force-kills VARA,
-            # Direwolf, rigctld and the helper-tab processes (matched by command
-            # line — it can never touch this server's python), then relaunches
-            # start-bpq-wt.bat so everything comes back in the right order.
-            # Alerts are suppressed while the stack settles; a delayed re-probe
-            # + rebuild refreshes the dashboard once things should be back.
+            # One-click stack control. Launches restart_node.ps1/.sh DETACHED in
+            # one of three modes, taken from the JSON body ({"mode": "..."},
+            # default "restart"):
+            #   restart  close the whole stack, pause, relaunch it
+            #   stop     close it and leave it down (deliberate shutdown)
+            #   start    launch it without closing anything first
+            # Closing means: gracefully close BPQMail/BPQChat/BPQ32, force-kill
+            # VARA, Direwolf, rigctld and the helper-tab processes (matched by
+            # command line — it can never touch this server's python).
+            # Alerts are suppressed while the stack settles; after a "stop" they
+            # stay suppressed until the stack is started again, since being down
+            # is then the intended state. A delayed re-probe + rebuild refreshes
+            # the dashboard once the new state should have settled.
+            body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
             try:
+                try:
+                    mode = (json.loads(body).get("mode") or "restart") if body else "restart"
+                except Exception:
+                    mode = "restart"
+                if mode not in ("restart", "stop", "start"):
+                    self._send(400, json.dumps({"error": f"bad mode {mode!r}"}).encode())
+                    return
                 if not RESTART_SCRIPT.exists():
                     self._send(500, json.dumps(
                         {"error": f"{RESTART_SCRIPT.name} not found"}).encode())
@@ -1182,6 +1292,11 @@ class Handler(BaseHTTPRequestHandler):
                     _node_state["maintenance_until"] = (
                         datetime.now() + timedelta(seconds=RESTART_MAINTENANCE_S)
                     ).strftime("%Y-%m-%dT%H:%M:%S")
+                    # A shutdown is open-ended: mark it so alerts stay quiet and
+                    # the dashboard shows "shut down by operator" rather than a
+                    # red "node unreachable". start/restart clears the mark.
+                    _node_state["stack_stopped_at"] = (_ts_now_iso() if mode == "stop"
+                                                       else None)
                     for st in (_node_state.get("modems") or {}).values():
                         st["restart_failed"]   = False
                         st["restart_attempts"] = 0
@@ -1194,7 +1309,8 @@ class Handler(BaseHTTPRequestHandler):
                     # hidden console keeps it alive and independent of this server.
                     subprocess.Popen(
                         ["powershell", "-NoProfile", "-NonInteractive",
-                         "-ExecutionPolicy", "Bypass", "-File", str(RESTART_SCRIPT)],
+                         "-ExecutionPolicy", "Bypass", "-File", str(RESTART_SCRIPT),
+                         "-Mode", mode],
                         stdin=subprocess.DEVNULL, stdout=_launcher_log,
                         stderr=subprocess.STDOUT,
                         creationflags=(subprocess.CREATE_NO_WINDOW
@@ -1205,25 +1321,30 @@ class Handler(BaseHTTPRequestHandler):
                     # same intent as CREATE_NEW_PROCESS_GROUP above — it survives
                     # regardless of what happens to this server.
                     subprocess.Popen(
-                        ["bash", str(RESTART_SCRIPT)],
+                        ["bash", str(RESTART_SCRIPT), mode],
                         stdin=subprocess.DEVNULL, stdout=_launcher_log,
                         stderr=subprocess.STDOUT,
                         start_new_session=True, close_fds=True)
-                _log_reachability("manual full-stack restart triggered from dashboard")
-                _log_modem("stack", "manual full-stack restart triggered from dashboard")
-                print("  Full-stack restart triggered from dashboard")
+                _what = {"restart": "full-stack restart", "stop": "stack shutdown",
+                         "start": "stack start"}[mode]
+                _log_reachability(f"manual {_what} triggered from dashboard")
+                _log_modem("stack", f"manual {_what} triggered from dashboard")
+                print(f"  Manual {_what} triggered from dashboard")
+
+                # How long before the new state should have settled: a shutdown
+                # is quick, a start skips the shutdown half, a restart does both.
+                _delays = {"restart": (150, 90), "start": (110, 90), "stop": (35, 30)}[mode]
 
                 def _post_restart_refresh():
-                    # restart_node.ps1 takes ~135s end to end (Close All + DF
-                    # settle + human-speed pause + relaunch + verify); re-probe
-                    # after it should be done, then again in case something
-                    # was slow.
-                    for delay in (150, 90):
+                    # Re-probe once the script should be done, then again in
+                    # case something was slow.
+                    for delay in _delays:
                         time.sleep(delay)
                         force_probe()
                         _trigger_rebuild()
                 threading.Thread(target=_post_restart_refresh, daemon=True).start()
-                self._send(200, json.dumps({"ok": True, "msg": "restart launched"}).encode())
+                self._send(200, json.dumps({"ok": True, "mode": mode,
+                                            "msg": f"{_what} launched"}).encode())
             except Exception as e:
                 self._send(500, json.dumps({"error": str(e)}).encode())
         elif path == "/api/pause-alerts":
@@ -1284,6 +1405,31 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(500, json.dumps({"error": err}).encode())
             except Exception as e:
                 self._send(500, json.dumps({"error": str(e)}).encode())
+        elif path == "/api/welcomed":
+            # Mark/unmark a gateway user as having been sent the welcome
+            # message. Body is either {call, sent} for a single toggle, or
+            # {merge: {CALL: iso, ...}} for the one-time import of a browser's
+            # legacy localStorage ledger.
+            body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            try:
+                data = json.loads(body) if body else {}
+                if isinstance(data.get("merge"), dict):
+                    added = db_merge_welcomed(data["merge"])
+                    if added:
+                        print(f"  Welcome ledger: imported {added} call(s) from a browser")
+                    self._send(200, json.dumps({"ok": True, "added": added,
+                                                "welcomed": db_get_welcomed()}).encode())
+                    return
+                call = (data.get("call") or "").upper().strip()
+                if not call:
+                    self._send(400, b'{"error":"call required"}'); return
+                sent = bool(data.get("sent", True))
+                if sent: db_set_welcomed(call, data.get("sent_at"))
+                else:    db_clear_welcomed(call)
+                print(f"  Welcome ledger: {call} {'marked sent' if sent else 'cleared'}")
+                self._send(200, json.dumps({"ok": True, "call": call, "sent": sent}).encode())
+            except Exception as e:
+                self._send(500, json.dumps({"error": str(e)}).encode())
         elif path == "/api/settings":
             # Saves station/QRZ/sysop/notification settings, then reloads the
             # in-process config and kicks off a rebuild so the change is
@@ -1310,6 +1456,9 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path.startswith("/api/email/"):
             db_delete_email(path.split("/")[-1])
+            self._send(200, json.dumps({"ok": True}).encode())
+        elif path.startswith("/api/welcomed/"):
+            db_clear_welcomed(path.split("/")[-1])
             self._send(200, json.dumps({"ok": True}).encode())
         else:
             self._send(404, b'{"error":"not found"}')

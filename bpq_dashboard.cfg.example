@@ -141,10 +141,12 @@ alert_after_failures = 3
 
 
 # ---------------------------------------------------------------------------
-# One-click full-stack restart, triggered from the dashboard's "Restart Node"
-# button (/api/restart-node). dashboard_server.py picks restart_node.ps1 on
-# Windows or restart_node.sh on Linux/Mac automatically — this same [restart]
-# section drives both. All keys optional — each script falls back to its own
+# One-click stack control — restart, shut down, or start the whole BPQ stack,
+# triggered from the dashboard's "Stack" menu (/api/restart-node).
+# dashboard_server.py picks restart_node.ps1 on Windows or restart_node.sh on
+# Linux/Mac automatically — this same [restart] section drives both, and all
+# three modes (restart / stop / start) use the same keys.  start_script is what
+# Start and Restart launch; Shut Down never needs it. All keys optional — each script falls back to its own
 # generic process list if this section (or a key in it) is absent.
 # ---------------------------------------------------------------------------
 [restart]

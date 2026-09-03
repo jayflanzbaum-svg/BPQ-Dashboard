@@ -1,5 +1,10 @@
-# restart_node.ps1 — one-click full BPQ stack restart, triggered from the
-# dashboard (/api/restart-node).
+# restart_node.ps1 — one-click BPQ stack restart / shutdown / start, triggered
+# from the dashboard (/api/restart-node).
+#
+# Modes (-Mode, default 'restart'):
+#   restart  close the whole stack, pause, then relaunch it
+#   stop     close the whole stack and leave it down (deliberate shutdown)
+#   start    launch the stack without closing anything first
 #
 # Config-driven via the [restart] section of bpq_dashboard.cfg (see
 # bpq_dashboard.cfg.example) — every key is optional and falls back to a
@@ -15,7 +20,7 @@
 #   displayfusion_profile -> DisplayFusion window-position-profile to reapply
 #                            after the restart (default: none — step skipped)
 #
-# Routine:
+# Routine (steps 1-2 are skipped in 'start' mode; 3-5 in 'stop' mode):
 #   1. BPQ32 Console > Window > Close All BPQ32 Programs (closes its own
 #      console/Mail/Chat and shuts down its VARA TNCs)
 #   2. Close any cmd/py/python process whose command line matches a
@@ -29,6 +34,14 @@
 # SAFETY: helper processes are matched by *command line*, never by bare
 # python.exe/cmd.exe image name — so this can never kill dashboard_server.py
 # (which is also python) or unrelated console windows.
+
+param(
+    # restart = close the stack then relaunch it (default, the banner button)
+    # stop    = close the stack and leave it down
+    # start   = launch the stack without closing anything first
+    [ValidateSet('restart', 'stop', 'start')]
+    [string]$Mode = 'restart'
+)
 
 $ErrorActionPreference = 'SilentlyContinue'
 $LogFile = Join-Path $PSScriptRoot 'bpq_restart.log'
@@ -98,83 +111,101 @@ public class BpqMenu {
 }
 "@
 
-Log '=== Full-stack restart requested from dashboard ==='
+Log "=== Full-stack $Mode requested from dashboard ==="
 
-# ── 1. BPQ32 Console > Window > Close All BPQ32 Programs ─────────────────────
-# Find the menu item by its text (verified: 'Close all BPQ32 Programs',
-# command id 412 in v6.0.25.1) and post the same WM_COMMAND the menu click
-# sends. Falls back to graceful window closes if the menu walk fails.
-$closedViaMenu = $false
-$bpq = Get-Process -Name bpq32 | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero } | Select-Object -First 1
-if ($bpq) {
-    $hMenu = [BpqMenu]::GetMenu($bpq.MainWindowHandle)
-    if ($hMenu -ne [IntPtr]::Zero) {
-        $count = [BpqMenu]::GetMenuItemCount($hMenu)
-        for ($i = 0; $i -lt $count -and -not $closedViaMenu; $i++) {
-            $hSub = [BpqMenu]::GetSubMenu($hMenu, $i)
-            if ($hSub -eq [IntPtr]::Zero) { continue }
-            $n = [BpqMenu]::GetMenuItemCount($hSub)
-            for ($j = 0; $j -lt $n; $j++) {
-                $sb = New-Object System.Text.StringBuilder 256
-                [BpqMenu]::GetMenuString($hSub, [uint32]$j, $sb, 256, 0x400) | Out-Null
-                if (($sb.ToString() -replace '&', '') -like '*Close all BPQ32*') {
-                    $id = [BpqMenu]::GetMenuItemID($hSub, $j)
-                    if ($id -ne 4294967295) {
-                        [BpqMenu]::PostMessage($bpq.MainWindowHandle, 0x0111, [IntPtr][int64]$id, [IntPtr]::Zero) | Out-Null
-                        Log "sent 'Close all BPQ32 Programs' (menu id $id) to BPQ32 Console"
-                        $closedViaMenu = $true
-                        break
+if ($Mode -eq 'start') {
+    Log 'start mode - nothing to close, launching only'
+} else {
+    # ── 1. BPQ32 Console > Window > Close All BPQ32 Programs ─────────────────────
+    # Find the menu item by its text (verified: 'Close all BPQ32 Programs',
+    # command id 412 in v6.0.25.1) and post the same WM_COMMAND the menu click
+    # sends. Falls back to graceful window closes if the menu walk fails.
+    $closedViaMenu = $false
+    $bpq = Get-Process -Name bpq32 | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero } | Select-Object -First 1
+    if ($bpq) {
+        $hMenu = [BpqMenu]::GetMenu($bpq.MainWindowHandle)
+        if ($hMenu -ne [IntPtr]::Zero) {
+            $count = [BpqMenu]::GetMenuItemCount($hMenu)
+            for ($i = 0; $i -lt $count -and -not $closedViaMenu; $i++) {
+                $hSub = [BpqMenu]::GetSubMenu($hMenu, $i)
+                if ($hSub -eq [IntPtr]::Zero) { continue }
+                $n = [BpqMenu]::GetMenuItemCount($hSub)
+                for ($j = 0; $j -lt $n; $j++) {
+                    $sb = New-Object System.Text.StringBuilder 256
+                    [BpqMenu]::GetMenuString($hSub, [uint32]$j, $sb, 256, 0x400) | Out-Null
+                    if (($sb.ToString() -replace '&', '') -like '*Close all BPQ32*') {
+                        $id = [BpqMenu]::GetMenuItemID($hSub, $j)
+                        if ($id -ne 4294967295) {
+                            [BpqMenu]::PostMessage($bpq.MainWindowHandle, 0x0111, [IntPtr][int64]$id, [IntPtr]::Zero) | Out-Null
+                            Log "sent 'Close all BPQ32 Programs' (menu id $id) to BPQ32 Console"
+                            $closedViaMenu = $true
+                            break
+                        }
                     }
                 }
             }
         }
     }
-}
-if (-not $closedViaMenu) {
-    Log 'BPQ32 menu not found - falling back to graceful window closes'
-    foreach ($name in $CloseNames) {
-        Get-Process -Name $name | ForEach-Object {
-            Log "closing $($_.ProcessName) (pid $($_.Id)) gracefully"
-            $_.CloseMainWindow() | Out-Null
-        }
-    }
-}
-
-# Give the stack up to 25s to shut everything down (console, Mail, Chat, VARA
-# TNCs) and let any window-manager cleanup trigger (e.g. DisplayFusion) run.
-foreach ($wait in 1..25) {
-    Start-Sleep -Seconds 1
-    if (-not (Get-Process -Name $CloseNames)) { break }
-}
-
-# Force-kill any stragglers so the relaunch starts from a clean slate.
-foreach ($img in $CloseImages) {
-    $found = tasklist /FI "IMAGENAME eq $img" /NH 2>$null | Select-String $img
-    if ($found) {
-        Log "straggler: force-killing $img"
-        taskkill /F /IM $img 2>$null | Out-Null
-    }
-}
-
-# ── 2. Close matching helper-script windows ───────────────────────────────────
-# Killing each helper's host process closes its console/tab. Matched against
-# the FULL COMMAND LINE (never bare image name), so this can never kill
-# dashboard_server.py (also python) or an unrelated console window.
-Get-CimInstance Win32_Process |
-    Where-Object { $_.Name -in @('cmd.exe', 'py.exe', 'python.exe', 'pythonw.exe') -and $_.CommandLine } |
-    ForEach-Object {
-        $cl = $_.CommandLine.ToLower()
-        foreach ($n in $needles) {
-            if ($cl.Contains($n)) {
-                Log "closing helper: $($_.Name) (pid $($_.ProcessId)) [matched '$n']"
-                Stop-Process -Id $_.ProcessId -Force
-                break
+    if (-not $closedViaMenu) {
+        Log 'BPQ32 menu not found - falling back to graceful window closes'
+        foreach ($name in $CloseNames) {
+            Get-Process -Name $name | ForEach-Object {
+                Log "closing $($_.ProcessName) (pid $($_.Id)) gracefully"
+                $_.CloseMainWindow() | Out-Null
             }
         }
     }
 
+    # Give the stack up to 25s to shut everything down (console, Mail, Chat, VARA
+    # TNCs) and let any window-manager cleanup trigger (e.g. DisplayFusion) run.
+    foreach ($wait in 1..25) {
+        Start-Sleep -Seconds 1
+        if (-not (Get-Process -Name $CloseNames)) { break }
+    }
+
+    # Force-kill any stragglers so the relaunch starts from a clean slate.
+    foreach ($img in $CloseImages) {
+        $found = tasklist /FI "IMAGENAME eq $img" /NH 2>$null | Select-String $img
+        if ($found) {
+            Log "straggler: force-killing $img"
+            taskkill /F /IM $img 2>$null | Out-Null
+        }
+    }
+
+    # ── 2. Close matching helper-script windows ───────────────────────────────────
+    # Killing each helper's host process closes its console/tab. Matched against
+    # the FULL COMMAND LINE (never bare image name), so this can never kill
+    # dashboard_server.py (also python) or an unrelated console window.
+    Get-CimInstance Win32_Process |
+        Where-Object { $_.Name -in @('cmd.exe', 'py.exe', 'python.exe', 'pythonw.exe') -and $_.CommandLine } |
+        ForEach-Object {
+            $cl = $_.CommandLine.ToLower()
+            foreach ($n in $needles) {
+                if ($cl.Contains($n)) {
+                    Log "closing helper: $($_.Name) (pid $($_.ProcessId)) [matched '$n']"
+                    Stop-Process -Id $_.ProcessId -Force
+                    break
+                }
+            }
+        }
+}
+
+# In 'stop' mode we are done: the stack stays down until the operator
+# starts it again from the dashboard. Alerts stay suppressed server-side
+# for as long as the stack is marked stopped, so the silence is deliberate.
+if ($Mode -eq 'stop') {
+    Start-Sleep -Seconds 3
+    $status = foreach ($p in $CloseNames) {
+        if (Get-Process -Name $p) { "$p=STILL-UP" } else { "$p=down" }
+    }
+    Log ("final state: " + ($status -join ' '))
+    Log '=== Stack shutdown complete ==='
+    exit 0
+}
+
 # ── 3. Human-speed pause, then launch the start script ────────────────────────
-Start-Sleep -Seconds 30
+# Only needed after a shutdown — in 'start' mode there is nothing to settle.
+if ($Mode -ne 'start') { Start-Sleep -Seconds 30 }
 Log "relaunching $StartBat"
 Start-Process -FilePath $StartBat -WorkingDirectory (Split-Path $StartBat)
 

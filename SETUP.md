@@ -145,11 +145,26 @@ See `bpq_dashboard.cfg.example` for the full field list and a VARA example.
 Direwolf liveness is checked via `tasklist`/PowerShell on Windows or `pgrep`
 on Linux/Mac — nothing extra to configure for that part.
 
-## 7. One-click full-stack restart — optional
+## 7. One-click stack control — optional
 
-The dashboard's "Restart Node" button runs `restart_node.ps1` (Windows) or
-`restart_node.sh` (Linux/Mac) — picked automatically. Both read the same
-`[restart]` section:
+The action bar's **⏻ Stack** menu (and the "Restart BPQ Stack" button on the
+alert banners) runs `restart_node.ps1` (Windows) or `restart_node.sh`
+(Linux/Mac) — picked automatically — in one of three modes:
+
+| Menu item | Mode | What it does |
+|---|---|---|
+| Restart BPQ Stack | `restart` | Closes the whole stack, pauses, relaunches it |
+| Shut Down BPQ Stack | `stop` | Closes it and leaves it down |
+| ▶ Start BPQ Stack | `start` | Launches it without closing anything first |
+
+The Stack menu is always available, so you can take the node off the air on
+purpose — antenna work, rig off, travel — without waiting for something to
+break. While it is deliberately shut down the dashboard shows an amber
+"shut down from the dashboard" banner instead of a red outage one, and outage
+and modem alerts stay suppressed until it is started again (from the dashboard
+or by hand on the BPQ machine — either clears the flag).
+
+All three modes read the same `[restart]` section:
 ```ini
 [restart]
 start_script         = C:\path\to\your\start-script.bat   ; or .sh on Linux
@@ -157,9 +172,9 @@ close_processes       =                                     ; blank = platform d
 extra_helper_needles  =                                     ; your own extra scripts, if any
 displayfusion_profile =                                     ; Windows + DisplayFusion only
 ```
-Leave `start_script` blank and the button will still close down the stack,
-just won't relaunch anything — set it once you know the exact command that
-starts your stack. See `bpq_dashboard.cfg.example` for the full explanation
+Leave `start_script` blank and the stack will still close down, it just won't
+relaunch anything — set it once you know the exact command that starts your
+stack (Start and Restart need it; Shut Down doesn't). See `bpq_dashboard.cfg.example` for the full explanation
 of each key, including the per-platform default process lists.
 
 ## 8. Troubleshooting

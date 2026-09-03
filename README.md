@@ -21,7 +21,7 @@ Parses BPQ32 log files, fetches live data from the BPQ32 web interface, and gene
 - **Light + dark mode** — toggle in the header
 - **In-dashboard Settings page** — configure station identity, QRZ/sysop credentials, and outage notifications without editing any files
 - **Modem monitoring** — optional per-modem (Direwolf/VARA) liveness checks and auto-restart, configured in `bpq_dashboard.cfg`
-- **One-click full-stack restart** — config-driven; works with any BPQ32/LinBPQ stack, DisplayFusion optional
+- **One-click stack control** — restart, shut down or start the whole BPQ stack from the action bar (not just when something is down); config-driven, works with any BPQ32/LinBPQ stack, DisplayFusion optional
 - **Cross-platform** — Windows or Linux/Mac, auto-detected
 
 ## Requirements
@@ -67,8 +67,8 @@ The dashboard opens automatically in your browser at `http://127.0.0.1:5999`.
 | `SETUP.md` | Full setup walkthrough — start here if this is your first time |
 | `bpq_dashboard.py` | Main script — parses logs, resolves locations, generates HTML |
 | `dashboard_server.py` | Local HTTP server — serves the dashboard, Settings API, and monitoring |
-| `restart_node.ps1` | Windows: config-driven one-click full-stack restart, run detached by `/api/restart-node` |
-| `restart_node.sh` | Linux/Mac: same, via `pgrep`/`pkill` instead of Windows process APIs |
+| `restart_node.ps1` | Windows: config-driven stack restart/shutdown/start (`-Mode restart\|stop\|start`), run detached by `/api/restart-node` |
+| `restart_node.sh` | Linux/Mac: same (`restart_node.sh [restart\|stop\|start]`), via `pgrep`/`pkill` instead of Windows process APIs |
 | `refresh.bat` | Windows one-click refresh — runs the script and opens the browser |
 | `bpq_dashboard.cfg.example` | Committed config template — copy to `bpq_dashboard.cfg` and fill in |
 | `bpq_dashboard.cfg` | Your credentials/station config — gitignored, created on first run |

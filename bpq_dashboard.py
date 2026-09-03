@@ -895,9 +895,16 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
                node_stats: dict = None, node_ports: list = None,
                node_users: list = None,
                lists_meta: dict = None,
-               node_state: dict = None) -> str:
+               node_state: dict = None,
+               welcomed: dict = None) -> str:
     if email_overrides is None:
         email_overrides = {}
+    if welcomed is None:
+        welcomed = {}
+    # Baked into the page so the "welcomed" check marks render correctly even
+    # when this HTML is opened with no dashboard server reachable (a synced
+    # copy, another machine). The JS re-syncs from /api/welcomed when it can.
+    welcomed_json = json.dumps({str(k).upper(): (v or True) for k, v in welcomed.items()})
     if node_stats is None:
         node_stats = {}
     if node_ports is None:
@@ -1451,6 +1458,53 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
             '🔕 Pause Alerts</button>'
         )
 
+    # -- Stack control: start / restart / shut down the whole BPQ stack.
+    # Always available, not only when something is down — the dashboard is the
+    # station's remote control, so the operator can take the stack off the air
+    # deliberately (antenna work, rig off, travel) and bring it back the same
+    # way. dashboard_server.py's /api/restart-node runs restart_node.ps1|sh in
+    # the matching mode and sets stack_stopped_at while it is deliberately down;
+    # alerts stay suppressed for as long as that is set.
+    _stack_stopped_at  = node_state.get("stack_stopped_at")
+    _stack_stopped_txt = ""
+    if _stack_stopped_at:
+        try:
+            _stack_stopped_txt = (datetime.fromisoformat(_stack_stopped_at)
+                                  .strftime("%I:%M %p").lstrip("0"))
+        except Exception:
+            _stack_stopped_txt = ""
+    if _stack_stopped_at:
+        _stack_ctl = (
+            '<button class="ports-chip" id="stack-chip" '
+            "onclick=\"stackAction('start', this)\" "
+            'title="Launch BPQ32, the TNCs and the helper tabs again" '
+            'style="background:rgba(34,197,94,.12);color:#16a34a;'
+            'border-color:rgba(34,197,94,.35)">\u25b6 Start BPQ Stack</button>'
+        )
+    else:
+        _stack_ctl = (
+            '<div class="split-btn" id="stack-ctl">'
+              '<button class="ports-chip" id="stack-chip" onclick="stackToggleMenu(event)" '
+              'aria-haspopup="menu" aria-expanded="false" '
+              'title="Restart or shut down the whole BPQ stack">'
+              '\u23fb Stack<span class="caret">\u25b8</span></button>'
+              '<div class="split-menu stack-menu" id="stack-menu" role="menu">'
+                '<div class="split-menu-item" role="menuitem" tabindex="0" '
+                "onclick=\"stackAction('restart')\">"
+                  '<div class="split-menu-label">Restart BPQ Stack</div>'
+                  '<div class="split-menu-sub">Closes everything, then relaunches '
+                  '\u00b7 ~2 min</div>'
+                '</div>'
+                '<div class="split-menu-item" role="menuitem" tabindex="0" '
+                "onclick=\"stackAction('stop')\">"
+                  '<div class="split-menu-label">Shut Down BPQ Stack</div>'
+                  '<div class="split-menu-sub">Closes everything and leaves it down'
+                  '</div>'
+                '</div>'
+              '</div>'
+            '</div>'
+        )
+
     # -- Reachability state for unreachable banner (Fix 2) --
     _reachable = node_state.get("reachable")
     _is_unreachable = (_reachable is False)
@@ -1586,6 +1640,40 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
               f'{_mbtns}</div>'
             '</div>'
         )
+
+    # A deliberate shutdown is not an outage: replace the red "node unreachable"
+    # and "modem down" cards with one amber card that says so and offers the way
+    # back. Alerts are already suppressed server-side while stack_stopped_at is
+    # set, so the banner is the only thing that needs to say it out loud.
+    if _stack_stopped_at:
+        _sd_when = f" at {_stack_stopped_txt}" if _stack_stopped_txt else ""
+        _banner_html = (
+            '<div role="alert" aria-live="polite" '
+            'style="display:flex;align-items:center;gap:14px;padding:12px 16px;'
+            'background:#FEF6E7;border:1px solid #F59E0B;border-left:4px solid #B45309;'
+            'border-radius:10px;margin:0 0 16px;">'
+              '<div style="width:22px;height:22px;border-radius:50%;background:#B45309;'
+              'color:#fff;font-weight:700;font-family:Inter,sans-serif;display:flex;'
+              'align-items:center;justify-content:center;font-size:12px;line-height:1;'
+              'flex-shrink:0">\u23fb</div>'
+              '<div style="flex:1">'
+                '<div style="font-size:14px;font-weight:500;color:#4A2E05">'
+                f'BPQ stack shut down from the dashboard{_sd_when}</div>'
+                '<div style="font-size:12px;font-weight:400;color:#7A4B08;margin-top:3px">'
+                'Outage and modem alerts stay suppressed until it is started again. '
+                'Numbers below are from the last time it ran.</div>'
+              '</div>'
+              '<div style="display:flex;gap:8px;flex-shrink:0">'
+              "<button onclick=\"stackAction('start', this)\" "
+              'style="background:#fff;border:0.5px solid #B45309;color:#B45309;'
+              'border-radius:6px;padding:5px 12px;font-size:11px;font-weight:500;'
+              'font-family:inherit;cursor:pointer;white-space:nowrap">'
+              'Start BPQ Stack</button>'
+              '</div>'
+            '</div>'
+        )
+        _modem_banner = ""
+        _stale_footer = ""
 
     _lists_pill = (
         f'<span class="lists-pill" title="{_pill_tip}" '
@@ -1725,6 +1813,7 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
             f'<span class="dot dot-{_active_dot}"></span>{_active_label}</span>'
             f'{_lists_pill}'
             f'{_notify_health_chip}'
+            f'{_stack_ctl}'
             f'{_alerts_pause_chip}'
           '</div>'
         '</div>'
@@ -1923,6 +2012,8 @@ body.dark .action-bar{{background:#1e293b;border-color:#334155}}
 .split-menu{{display:none;position:absolute;top:100%;left:0;margin-top:4px;min-width:240px;background:#fff;border:1px solid #e2e8f0;border-radius:10px;box-shadow:0 4px 12px rgba(0,0,0,.12);z-index:200;padding:4px;overflow:hidden}}
 body.dark .split-menu{{background:#1e293b;border-color:#334155}}
 .split-menu.show{{display:block}}
+/* Stack menu lives at the right end of the action bar - open leftwards */
+.stack-menu{{left:auto;right:0;min-width:260px}}
 .split-menu-item{{padding:8px 12px;border-radius:6px;cursor:pointer}}
 .split-menu-item:hover{{background:#f1f5f9}}
 body.dark .split-menu-item:hover{{background:#334155}}
@@ -1945,7 +2036,7 @@ body.dark .vitals-item strong{{color:#e2e8f0}}
 .dot-gray{{background:#94a3b8}}
 
 /* Ports collapse/expand */
-.ports-chip{{display:inline-flex;align-items:center;gap:4px;padding:3px 10px;border-radius:999px;background:#f1f5f9;border:1px solid #e2e8f0;font-size:.72rem;font-weight:600;color:#475569;cursor:pointer;font-family:inherit}}
+.ports-chip{{display:inline-flex;align-items:center;gap:4px;padding:6px 12px;min-height:28px;border-radius:999px;background:#f1f5f9;border:1px solid #e2e8f0;font-size:.72rem;font-weight:600;color:#475569;cursor:pointer;font-family:inherit}}
 .ports-chip:hover{{background:#e2e8f0}}
 body.dark .ports-chip{{background:#1e293b;border-color:#334155;color:#cbd5e1}}
 body.dark .ports-chip:hover{{background:#334155}}
@@ -2269,11 +2360,22 @@ function mkIcon(t){{
   }});
 }}
 const map=L.map('map').setView([30,-60],3);
-const TLIGHT='https://{{s}}.basemaps.cartocdn.com/light_all/{{z}}/{{x}}/{{y}}.png';
-const TDARK ='https://{{s}}.basemaps.cartocdn.com/dark_all/{{z}}/{{x}}/{{y}}.png';
-const TATTR ='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/">CARTO</a>';
-const TOPTS ={{maxZoom:19,subdomains:'abcd',attribution:TATTR}};
+// Esri gray canvas — keyless. CARTO's basemaps.cartocdn.com now bakes an
+// "API KEY REQUIRED" watermark into unauthenticated tiles, so we left it.
+// Esri splits the basemap into a label-free Base and a Reference (labels)
+// overlay, so each theme is two layers stacked.
+const ESRI  ='https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/';
+const TLIGHT=ESRI+'World_Light_Gray_Base/MapServer/tile/{{z}}/{{y}}/{{x}}';
+const TDARK =ESRI+'World_Dark_Gray_Base/MapServer/tile/{{z}}/{{y}}/{{x}}';
+const LLIGHT=ESRI+'World_Light_Gray_Reference/MapServer/tile/{{z}}/{{y}}/{{x}}';
+const LDARK =ESRI+'World_Dark_Gray_Reference/MapServer/tile/{{z}}/{{y}}/{{x}}';
+const TATTR ='Tiles &copy; <a href="https://www.esri.com/">Esri</a>';
+// Canvas tiles stop at z16; maxNativeZoom lets Leaflet upscale to z19 so the
+// map keeps the same zoom range it had on CARTO.
+const TOPTS ={{maxZoom:19,maxNativeZoom:16,attribution:TATTR}};
+const LOPTS ={{maxZoom:19,maxNativeZoom:16,pane:'shadowPane'}};
 let tl=L.tileLayer(TLIGHT,TOPTS).addTo(map);
+let tlab=L.tileLayer(LLIGHT,LOPTS).addTo(map);
 const mkrs=[];
 stations.forEach(st=>{{
   const m=L.marker([st.lat,st.lng],{{icon:mkIcon(st.type)}});
@@ -2649,8 +2751,9 @@ function toggleTheme(){{
   const isDark=document.body.classList.toggle('dark');
   document.getElementById('ti').textContent=isDark?'☀️':'🌙';
   document.getElementById('tl').textContent=isDark?'Light mode':'Dark mode';
-  map.removeLayer(tl);
+  map.removeLayer(tl); map.removeLayer(tlab);
   tl=L.tileLayer(isDark?TDARK:TLIGHT,TOPTS).addTo(map);
+  tlab=L.tileLayer(isDark?LDARK:LLIGHT,LOPTS).addTo(map);
 }}
 
 // ── Unreachable-banner Retry button ──────────────────────────────────────────
@@ -2685,27 +2788,86 @@ async function restartModem(){{
   if(btn){{ btn.disabled = false; btn.textContent = 'Relaunch Direwolf'; }}
 }}
 
-// One-click full-stack restart. The server runs restart_node.ps1 detached:
-// it closes BPQ32/BPQMail/BPQChat, kills VARA, Direwolf, Hamlib and the
-// helper tabs, then relaunches start-bpq-wt.bat. Takes ~1 minute end to end;
-// the server re-probes and rebuilds afterwards, and the page's last-refresh
-// poll picks up the new state (plus a belt-and-braces reload here).
-async function restartNode(btn){{
-  if(!confirm('Restart the full BPQ stack?\\n\\nThis closes BPQ32, BPQMail/Chat, ' +
-              'VARA, Direwolf, Hamlib and the helper tabs, then relaunches ' +
-              'everything in order via start-bpq-wt.bat.\\n\\nExpect about a ' +
-              'minute of downtime.')) return;
-  if(btn){{ btn.disabled = true; btn.textContent = 'Restarting stack...'; }}
+// \u2500\u2500 Stack control: start / restart / shut down \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
+// The server runs restart_node.ps1/.sh detached in the requested mode: it closes
+// BPQ32/BPQMail/BPQChat, kills VARA, Direwolf, Hamlib and the helper tabs, and
+// (except for 'stop') relaunches the lot via the configured start script. A
+// 'stop' also marks the stack as deliberately down, so outage alerts stay quiet
+// until it is started again. The server re-probes and rebuilds afterwards; the
+// page's last-refresh poll picks the new state up, plus a reload here.
+const STACK_MODES = {{
+  restart: {{
+    confirm: 'Restart the full BPQ stack?\\n\\nThis closes BPQ32, BPQMail/Chat, ' +
+             'VARA, Direwolf, Hamlib and the helper tabs, then relaunches ' +
+             'everything in order.\\n\\nExpect about two minutes off the air.',
+    busy: 'Restarting stack...', done: 'Restarting \u2014 back in ~2 min', wait: 150000
+  }},
+  stop: {{
+    confirm: 'Shut the BPQ stack DOWN and leave it down?\\n\\nThis closes BPQ32, ' +
+             'BPQMail/Chat, VARA, Direwolf, Hamlib and the helper tabs and does ' +
+             'NOT restart them.\\n\\nThe node stays off the air until you start ' +
+             'it again \u2014 from this dashboard or on the BPQ machine. Outage ' +
+             'alerts are suppressed while it is off.',
+    busy: 'Shutting down...', done: 'Stack shut down', wait: 40000
+  }},
+  start: {{
+    confirm: 'Start the BPQ stack now?\\n\\nLaunches BPQ32, the TNCs and the ' +
+             'helper tabs via the configured start script.',
+    busy: 'Starting stack...', done: 'Starting \u2014 up in ~1 min', wait: 110000
+  }}
+}};
+
+async function stackAction(mode, btn){{
+  const spec = STACK_MODES[mode];
+  if(!spec) return;
+  stackCloseMenu();
+  if(!confirm(spec.confirm)) return;
+  const el   = btn || document.getElementById('stack-chip');
+  const orig = el ? el.innerHTML : '';
+  if(el){{ el.disabled = true; el.textContent = spec.busy; }}
   try{{
-    const r = await fetch('/api/restart-node', {{method:'POST'}});
+    const r = await fetch('/api/restart-node', {{
+      method:'POST', headers:{{'Content-Type':'application/json'}},
+      body: JSON.stringify({{mode: mode}})
+    }});
     if(r.ok){{
-      if(btn){{ btn.textContent = 'Restarting — back in ~1 min'; }}
-      setTimeout(()=>location.reload(), 90000);
+      if(el){{ el.textContent = spec.done; }}
+      setTimeout(()=>location.reload(), spec.wait);
       return;
     }}
   }}catch(e){{}}
-  if(btn){{ btn.disabled = false; btn.textContent = 'Restart BPQ Stack'; }}
+  if(el){{ el.disabled = false; el.innerHTML = orig; }}
 }}
+
+// The alert banners' "Restart BPQ Stack" buttons still call this.
+function restartNode(btn){{ return stackAction('restart', btn); }}
+
+function stackToggleMenu(e){{
+  if(e) e.stopPropagation();
+  const m = document.getElementById('stack-menu');
+  const c = document.getElementById('stack-chip');
+  if(!m||!c) return;
+  const open = m.classList.toggle('show');
+  c.setAttribute('aria-expanded', open ? 'true' : 'false');
+}}
+
+function stackCloseMenu(){{
+  const m = document.getElementById('stack-menu');
+  const c = document.getElementById('stack-chip');
+  if(m) m.classList.remove('show');
+  if(c && m) c.setAttribute('aria-expanded', 'false');
+}}
+
+// Close the stack menu on outside click or Esc
+document.addEventListener('click', e => {{
+  const m = document.getElementById('stack-menu');
+  if(!m || !m.classList.contains('show')) return;
+  if(e.target.closest('#stack-ctl')) return;
+  stackCloseMenu();
+}});
+document.addEventListener('keydown', e => {{
+  if(e.key === 'Escape') stackCloseMenu();
+}});
 
 // Pause/resume email+SMS alerts (outage + modem), e.g. before deliberately
 // powering the station off. Monitoring itself keeps running — only the
@@ -2822,7 +2984,13 @@ document.addEventListener('keydown', e => {{
 }});
 
 // ── Email edit modal ──────────────────────────────────────────────────────────
-const API = 'http://127.0.0.1:5999';
+// Talk to whichever server actually served this page — that way the dashboard
+// works over the LAN from another machine, not just on the node itself. A copy
+// opened straight off disk (file://) has no origin to use, so fall back to the
+// node's loopback address.
+const API = (location.protocol === 'http:' || location.protocol === 'https:')
+  ? location.origin
+  : 'http://127.0.0.1:5999';
 let _emailCall = '';
 
 function editEmail(call, currentEmail) {{
@@ -2941,24 +3109,89 @@ function _wlcIcon(sent) {{
     : `<span style="vertical-align:middle" title="Not yet welcomed \\u2014 click to mark as sent">${{_svgX}}</span>`;
 }}
 
-function initWelcomeStatus() {{
+// Who has already been welcomed. This lives in the server's SQLite DB, not in
+// the browser — the old localStorage version silently lost the entire record
+// the moment the dashboard was opened on a different machine or browser
+// profile. WELCOMED is baked in at build time so the check marks are correct
+// even for a copy of this file opened straight off disk with no server
+// reachable; refreshWelcomed() then re-syncs it live, and every toggle is
+// written back through the API.
+let WELCOMED = {welcomed_json};
+
+function _wlcRender() {{
   document.querySelectorAll('.wlc-status').forEach(el => {{
-    const call = el.id.replace('wlc-','');
-    const sent = localStorage.getItem('wlc-sent-' + call);
-    el.innerHTML = _wlcIcon(!!sent);
+    el.innerHTML = _wlcIcon(!!WELCOMED[el.id.replace('wlc-','')]);
   }});
 }}
 
-function toggleWelcomed(call) {{
-  const key = 'wlc-sent-' + call;
-  const el = document.getElementById('wlc-' + call);
-  if (localStorage.getItem(key)) {{
-    localStorage.removeItem(key);
-    if (el) el.innerHTML = _wlcIcon(false);
-  }} else {{
-    localStorage.setItem(key, new Date().toISOString());
-    if (el) el.innerHTML = _wlcIcon(true);
+async function refreshWelcomed() {{
+  try {{
+    const r = await fetch(API + '/api/welcomed');
+    if(!r.ok) return;
+    WELCOMED = await r.json();
+    _wlcRender();
+    migrateLocalWelcomed();
+  }} catch(e) {{ /* server unreachable — keep the state baked into the page */ }}
+}}
+
+// One-time rescue of the old per-browser ledger: any `wlc-sent-*` keys still
+// sitting in this browser get pushed up to the server (which keeps whatever it
+// already has and only adds calls it has never seen), then deleted locally so
+// this runs exactly once per browser.
+async function migrateLocalWelcomed() {{
+  const legacy = {{}};
+  for (let i = 0; i < localStorage.length; i++) {{
+    const k = localStorage.key(i);
+    if (k && k.indexOf('wlc-sent-') === 0) legacy[k.slice(9)] = localStorage.getItem(k) || '';
   }}
+  if (!Object.keys(legacy).length) return;
+  try {{
+    const r = await fetch(API + '/api/welcomed', {{
+      method: 'POST',
+      headers: {{'Content-Type': 'application/json'}},
+      body: JSON.stringify({{merge: legacy}})
+    }});
+    if(!r.ok) return;
+    const d = await r.json();
+    if (d.welcomed) {{ WELCOMED = d.welcomed; _wlcRender(); }}
+    Object.keys(legacy).forEach(c => localStorage.removeItem('wlc-sent-' + c));
+    console.log('Welcome ledger: imported ' + Object.keys(legacy).length +
+                ' call(s) from this browser (' + (d.added || 0) + ' new to the server).');
+  }} catch(e) {{ /* try again on the next load */ }}
+}}
+
+function initWelcomeStatus() {{
+  _wlcRender();
+  refreshWelcomed();
+}}
+
+// Writes through to the server. Returns true on success; on failure the icon is
+// rolled back and the caller says so, rather than quietly persisting nowhere.
+async function setWelcomed(call, sent) {{
+  const el   = document.getElementById('wlc-' + call);
+  const prev = WELCOMED[call];
+  if (sent) WELCOMED[call] = new Date().toISOString(); else delete WELCOMED[call];
+  if (el) el.innerHTML = _wlcIcon(sent);
+  try {{
+    const r = await fetch(API + '/api/welcomed', {{
+      method: 'POST',
+      headers: {{'Content-Type': 'application/json'}},
+      body: JSON.stringify({{call: call, sent: sent}})
+    }});
+    if(!r.ok) throw new Error('http ' + r.status);
+    return true;
+  }} catch(e) {{
+    if (prev === undefined) delete WELCOMED[call]; else WELCOMED[call] = prev;
+    if (el) el.innerHTML = _wlcIcon(!!WELCOMED[call]);
+    return false;
+  }}
+}}
+
+async function toggleWelcomed(call) {{
+  const ok = await setWelcomed(call, !WELCOMED[call]);
+  if (!ok) alert('Could not save \\u2014 the dashboard server is not reachable.\\n\\n' +
+                 'Welcome status is stored on the node now, so open the dashboard ' +
+                 'through it (refresh.bat, or http://<node-ip>:5999) to change it.');
 }}
 
 function openWelcome(call) {{
@@ -3008,14 +3241,18 @@ function sendViaWinlink() {{
   stat.style.color = '#8b5cf6';
 }}
 
-function markWelcomed() {{
+async function markWelcomed() {{
   if (!_wlcCall) return;
-  localStorage.setItem('wlc-sent-' + _wlcCall, new Date().toISOString());
-  const el = document.getElementById('wlc-' + _wlcCall);
-  if (el) el.innerHTML = _wlcIcon(true);
-  document.getElementById('wlc-status').textContent = '\\u2713 Marked as sent';
-  document.getElementById('wlc-status').style.color = '#22c55e';
-  setTimeout(closeWelcome, 1200);
+  const stat = document.getElementById('wlc-status');
+  const ok = await setWelcomed(_wlcCall, true);
+  if (ok) {{
+    stat.textContent = '\\u2713 Marked as sent';
+    stat.style.color = '#22c55e';
+    setTimeout(closeWelcome, 1200);
+  }} else {{
+    stat.textContent = '\\u2717 Not saved \\u2014 dashboard server unreachable';
+    stat.style.color = '#ef4444';
+  }}
 }}
 
 initWelcomeStatus();
@@ -4263,6 +4500,22 @@ def main():
             print(f"  DB emails loaded: {len(email_overrides)}")
     except Exception as e:
         print(f"  Could not load emails from DB: {e}")
+
+    # Welcome-message ledger — which gateway users have already been sent the
+    # welcome note. Server-side (SQLite) rather than per-browser localStorage,
+    # so the record survives opening the dashboard on a different machine.
+    welcomed = {}
+    try:
+        import sqlite3 as _sq
+        _conn = _sq.connect(str(script_dir / "bpq_history.db"))
+        _conn.execute("CREATE TABLE IF NOT EXISTS welcomed(call TEXT PRIMARY KEY, sent_at TEXT DEFAULT '')")
+        for row in _conn.execute("SELECT call, sent_at FROM welcomed"):
+            welcomed[row[0]] = row[1] or ""
+        _conn.close()
+        if welcomed:
+            print(f"  Welcome ledger loaded: {len(welcomed)} station(s)")
+    except Exception as e:
+        print(f"  Could not load welcome ledger from DB: {e}")
     # Build metadata about the list fetch for the freshness pill.
     # Also write a render-time WARNING if the fetch was fully unavailable so
     # the failure is captured in both the UI and the log.
@@ -4279,7 +4532,8 @@ def main():
                       node_stats=node_stats, node_ports=node_ports,
                       node_users=node_users,
                       lists_meta=lists_meta,
-                      node_state=node_state)
+                      node_state=node_state,
+                      welcomed=welcomed)
 
     # Save updated history to DB before writing HTML
     print("\nSaving history database...")

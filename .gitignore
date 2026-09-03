@@ -7,6 +7,10 @@ backups/
 
 # Real BBS user list (contains real callsigns/connect times of other operators)
 bbs_users.txt
+# One-time localStorage rescue dump - 37 real callsigns + send times
+welcomed-export.json
+# Recovery runbook for the above - names a real callsign as its worked example
+RECOVER-WELCOMED-HISTORY.md
 qrz_cache.json
 bpq_lists_cache.json
 bpq_lists_fetch.log
