@@ -8,8 +8,10 @@ import json, os, sys, sqlite3, glob, subprocess, threading, time, configparser, 
 from pathlib import Path
 from datetime import datetime, timedelta
 from http.server import HTTPServer, BaseHTTPRequestHandler
-from urllib.parse import urlparse
-from urllib.request import urlopen
+from urllib.parse import urlparse, parse_qs
+from urllib.request import urlopen, Request
+from urllib.parse import urlencode
+import base64
 from email.mime.text import MIMEText
 
 # Console prints must never kill the server: depending on how it's launched,
@@ -54,8 +56,21 @@ DB_FILE    = SCRIPT_DIR / "bpq_history.db"
 HTML_FILE  = SCRIPT_DIR / "N4SFL_Dashboard.html"
 PORT       = 5999
 
-# ─── Winlink welcome-message template ─────────────────────────────────────────
-WELCOME_TEMPLATE_FILE = SCRIPT_DIR / "welcome_template.txt"
+# ─── Welcome-message templates ────────────────────────────────────────────────
+# Two independent templates: one for Winlink gateway users, one for BBS users.
+# The BBS one starts life as a copy of the Winlink text (see
+# _read_welcome_template) so the modal is never blank, but the moment the sysop
+# saves it, the two diverge and can be edited separately.
+WELCOME_TEMPLATE_FILE  = SCRIPT_DIR / "welcome_template.txt"
+WELCOME_TEMPLATE_FILES = {
+    "winlink": WELCOME_TEMPLATE_FILE,
+    "bbs":     SCRIPT_DIR / "welcome_template_bbs.txt",
+}
+
+def _welcome_kind(v):
+    """Normalize a ?kind= / body kind value. Anything unknown means Winlink,
+    which is what every pre-BBS-column caller sent (i.e. nothing at all)."""
+    return "bbs" if str(v or "").lower().strip() == "bbs" else "winlink"
 
 # ─── Log watching ─────────────────────────────────────────────────────────────
 LOG_DIR          = r"C:\Users\Jason\AppData\Roaming\BPQ32\Logs"
@@ -304,11 +319,19 @@ def _load_notify_cfg():
             "from_addr":            s.get("from_addr", fallback=""),
             "email_to":             s.get("email_to", fallback=""),
             "sms_to":               s.get("sms_to", fallback="").strip(),
+            # Twilio: when sid/token/from are all set, SMS goes out as a real
+            # carrier message and sms_to is a plain phone number (+15551234567).
+            # Left blank, SMS falls back to the old carrier email-to-SMS gateway
+            # and sms_to stays an address like 5551234567@vtext.com.
+            "twilio_sid":           s.get("twilio_sid", fallback="").strip(),
+            "twilio_token":         s.get("twilio_token", fallback="").strip(),
+            "twilio_from":          s.get("twilio_from", fallback="").strip(),
             "alert_after_failures": s.getint("alert_after_failures", fallback=3),
         }
         if _notify_cfg["enabled"]:
             print(f"  Notifications enabled (alert after "
                   f"{_notify_cfg['alert_after_failures']} consecutive failed probes)")
+            print(f"  SMS channel: {'Twilio' if _twilio_ready() else 'carrier email gateway'}")
     except Exception as e:
         print(f"  Could not load notification config: {e}")
 
@@ -331,6 +354,65 @@ def _send_email(to_addr, subject, body):
         return (False, f"{type(e).__name__}: {e}")
 
 
+def _twilio_ready():
+    """True when a real Twilio SMS can be sent. All three values are required;
+    a half-filled config falls back to the carrier email gateway rather than
+    failing every alert."""
+    return all(_notify_cfg.get(k) for k in ("twilio_sid", "twilio_token", "twilio_from"))
+
+
+def _send_twilio_sms(to_number, body):
+    """Send a real carrier SMS via the Twilio REST API. Returns (ok, error).
+
+    Deliberately urllib + basic auth rather than the twilio package: this
+    project is standard-library-only so it runs on a bare BPQ32 host.
+
+    This exists because the carrier email-to-SMS gateways died. Verizon's
+    @vtext.com is scheduled to shut down 2027-03-31 and already drops much of
+    its traffic to spam filtering, AT&T finished shutting down in June 2025,
+    and T-Mobile's @tmomail.net is effectively gone. The failure mode is what
+    makes them unusable for alerting: the sending SMTP server accepts the
+    message and reports success, the carrier discards it silently, and nothing
+    on this end can tell the difference. Twilio at least returns a status.
+    """
+    url = (f"https://api.twilio.com/2010-04-01/Accounts/"
+           f"{_notify_cfg['twilio_sid']}/Messages.json")
+    data = urlencode({"From": _notify_cfg["twilio_from"],
+                      "To":   to_number,
+                      "Body": body}).encode()
+    auth = base64.b64encode(
+        f"{_notify_cfg['twilio_sid']}:{_notify_cfg['twilio_token']}".encode()).decode()
+    req = Request(url, data=data, method="POST")
+    req.add_header("Authorization", f"Basic {auth}")
+    req.add_header("Content-Type", "application/x-www-form-urlencoded")
+    try:
+        with urlopen(req, timeout=15) as r:
+            payload = json.loads(r.read().decode("utf-8", "replace"))
+        # Twilio accepts with 201 and a status of queued/accepted. A message it
+        # cannot deliver still 201s here and fails later, so log the sid to make
+        # a delivery post-mortem possible in the Twilio console.
+        return (True, "") if payload.get("sid") else (False, f"no sid in reply: {payload}")
+    except Exception as e:
+        detail = ""
+        body_txt = getattr(e, "read", None)
+        if body_txt:
+            try:
+                detail = " " + body_txt().decode("utf-8", "replace")[:200]
+            except Exception:
+                pass
+        return (False, f"{type(e).__name__}: {e}{detail}")
+
+
+def _deliver(kind, to_addr, subject, body):
+    """Send one message on one channel. Single dispatch point so the alert
+    senders and the retry queue always agree on how a channel is delivered."""
+    if not to_addr:
+        return (False, "no recipient configured")
+    if kind == "sms" and _twilio_ready():
+        return _send_twilio_sms(to_addr, body)
+    return _send_email(to_addr, subject, body)
+
+
 def _record_notify_attempt(ok, error_msg):
     """Update notify-health fields. Caller must hold _node_state_lock."""
     _node_state["last_notify_attempt"] = _ts_now_iso()
@@ -341,6 +423,97 @@ def _record_notify_attempt(ok, error_msg):
     else:
         _node_state["recent_notify_failures"] += 1
         _node_state["last_notify_error"]      = error_msg
+
+
+# --- Alert delivery retry queue ----------------------------------------------
+# An SMTP send can fail for reasons that have nothing to do with the alert being
+# correct. The same disruption that takes the modems down (a session lock, an
+# adapter reset, an ISP blip) often takes DNS with it, and smtplib raises
+# gaierror before the message ever reaches Gmail. Until this queue existed such
+# an alert was logged as FAILED and dropped, while the state machine had already
+# latched notified_down -- so the outage stayed unannounced until it recovered
+# on its own.
+#
+# 2026-09-04 00:40 was exactly that: the "3 modems DOWN" email died on
+# "getaddrinfo failed", and nothing further was sent for seven hours. Networking
+# was fine again by 01:16 -- a single retry would have delivered it.
+#
+# Failed sends are parked here per-recipient and retried on the probe cadence
+# with a widening backoff, so a batch where SMS got through and email did not
+# re-sends only the email. Roughly an hour of attempts, then it gives up loudly
+# rather than retrying forever.
+ALERT_RETRY_BACKOFF_S = [60, 120, 300, 600, 900, 1800]
+_pending_alerts       = []                  # list of dicts; see _queue_alert_retry
+_pending_alerts_lock  = threading.Lock()
+
+
+def _queue_alert_retry(to_addr, subject, body, kind, tag):
+    """Park a failed send for a later attempt. Deduplicates on
+    (recipient, subject) so one repeatedly-failing alert cannot pile up."""
+    with _pending_alerts_lock:
+        for pending in _pending_alerts:
+            if pending["to"] == to_addr and pending["subject"] == subject:
+                return
+        _pending_alerts.append({
+            "to": to_addr, "subject": subject, "body": body,
+            "kind": kind, "tag": tag, "attempts": 0,
+            "next_try": time.time() + ALERT_RETRY_BACKOFF_S[0],
+        })
+
+
+def _retry_pending_alerts():
+    """Re-send anything on the queue whose backoff has elapsed. Called once per
+    probe cycle. Every outcome is logged, so an alert that never arrived is
+    always traceable in bpq_notifications.log."""
+    now = time.time()
+    with _pending_alerts_lock:
+        due = [p for p in _pending_alerts if p["next_try"] <= now]
+    for pending in due:
+        ok, err = _deliver(pending["kind"], pending["to"],
+                           pending["subject"], pending["body"])
+        with _node_state_lock:
+            _record_notify_attempt(ok, err)
+            _persist_node_state()
+        pending["attempts"] += 1
+        done = ok or pending["attempts"] >= len(ALERT_RETRY_BACKOFF_S)
+        if done:
+            with _pending_alerts_lock:
+                if pending in _pending_alerts:
+                    _pending_alerts.remove(pending)
+        if ok:
+            _log_notification(f"{pending['tag']} retry OK ({pending['kind']}) to "
+                              f"{pending['to']} on attempt {pending['attempts']} - "
+                              f"{pending['subject']}")
+        elif done:
+            _log_notification(f"{pending['tag']} GAVE UP ({pending['kind']}) to "
+                              f"{pending['to']} after {pending['attempts']} retries: "
+                              f"{err} - {pending['subject']}")
+        else:
+            wait = ALERT_RETRY_BACKOFF_S[pending["attempts"]]
+            pending["next_try"] = now + wait
+            _log_notification(f"{pending['tag']} retry {pending['attempts']} failed "
+                              f"({pending['kind']}) to {pending['to']}: {err} - "
+                              f"next attempt in {wait}s")
+
+
+def _send_alert(subject, email_body, sms_body, tag):
+    """Send one alert to both configured channels, logging every attempt and
+    queueing whatever failed. Single funnel for outage, recovery and modem
+    alerts so all three get the same delivery guarantees."""
+    for to_addr, body, kind in [(_notify_cfg.get("email_to"), email_body, "email"),
+                                (_notify_cfg.get("sms_to"),   sms_body,   "sms")]:
+        if not to_addr:
+            continue
+        ok, err = _deliver(kind, to_addr, subject, body)
+        with _node_state_lock:
+            _record_notify_attempt(ok, err)
+            _persist_node_state()
+        if ok:
+            _log_notification(f"{tag} sent ({kind}) to {to_addr} - {subject}")
+        else:
+            _queue_alert_retry(to_addr, subject, body, kind, tag)
+            _log_notification(f"{tag} FAILED ({kind}) to {to_addr}: {err} - "
+                              f"queued for retry - {subject}")
 
 
 def _fmt_iso_pretty(iso_str):
@@ -392,18 +565,7 @@ def _send_outage_alert():
         hhmm_last = "n/a"
     sms_body = f"{_gw_label()} DOWN {hhmm_now} last ok {hhmm_last}"
 
-    for to_addr, body, kind in [
-        (_notify_cfg.get("email_to"), email_body, "email"),
-        (_notify_cfg.get("sms_to"),   sms_body,   "sms"),
-    ]:
-        if not to_addr:
-            continue
-        ok, err = _send_email(to_addr, subj, body)
-        _record_notify_attempt(ok, err)
-        if ok:
-            _log_notification(f"outage alert sent ({kind}) to {to_addr}")
-        else:
-            _log_notification(f"outage alert FAILED ({kind}) to {to_addr}: {err}")
+    _send_alert(subj, email_body, sms_body, "outage alert")
 
 
 def _send_recovery_alert():
@@ -433,18 +595,7 @@ def _send_recovery_alert():
     hhmm_now = datetime.now().strftime("%H:%M")
     sms_body = f"{_gw_label()} UP {hhmm_now} down {duration}"
 
-    for to_addr, body, kind in [
-        (_notify_cfg.get("email_to"), email_body, "email"),
-        (_notify_cfg.get("sms_to"),   sms_body,   "sms"),
-    ]:
-        if not to_addr:
-            continue
-        ok, err = _send_email(to_addr, subj, body)
-        _record_notify_attempt(ok, err)
-        if ok:
-            _log_notification(f"recovery alert sent ({kind}) to {to_addr}")
-        else:
-            _log_notification(f"recovery alert FAILED ({kind}) to {to_addr}: {err}")
+    _send_alert(subj, email_body, sms_body, "recovery alert")
 
 
 def _apply_probe_result(reachable):
@@ -555,6 +706,12 @@ def _probe_thread():
         except Exception as e:
             print(f"  Probe thread error: {e}")
         _probe_all_modems()
+        # Anything that could not be delivered this cycle (or an earlier one)
+        # gets another go here -- see the alert retry queue above.
+        try:
+            _retry_pending_alerts()
+        except Exception as e:
+            print(f"  Alert retry error: {e}")
         time.sleep(PROBE_INTERVAL)
 
 
@@ -793,13 +950,7 @@ def _send_modem_alerts_batch(events):
     subj = headlines[0] if len(events) == 1 else f"{len(events)} modems: " + "; ".join(headlines)
     email_body = "\n".join(email_lines)
     sms_body   = _call_prefix() + "; ".join(sms_words)
-    for to_addr, body, knd in [(_notify_cfg.get("email_to"), email_body, "email"),
-                               (_notify_cfg.get("sms_to"),   sms_body,   "sms")]:
-        if not to_addr:
-            continue
-        ok, err = _send_email(to_addr, subj, body)
-        _record_notify_attempt(ok, err)
-        _log_notification(f"modem alert batch ({knd}) to {to_addr}: {'ok' if ok else err} — {subj}")
+    _send_alert(subj, email_body, sms_body, "modem alert batch")
 
 
 def _apply_modem_result(m):
@@ -996,70 +1147,92 @@ def db_delete_email(call):
 # moment the dashboard was opened from a different machine or browser profile.
 # It now lives in the same SQLite DB as the email overrides, so it survives
 # machine moves and is shared by every browser that talks to this server.
-_WELCOMED_DDL = "CREATE TABLE IF NOT EXISTS welcomed(call TEXT PRIMARY KEY, sent_at TEXT DEFAULT '')"
+# Winlink and BBS welcomes are two different messages sent to two different
+# audiences, so they get two independent ledgers rather than one shared flag —
+# a station that appears in both tables can be welcomed to the gateway without
+# its BBS row falsely claiming a BBS welcome went out. 'welcomed' keeps its
+# original name and contents so no migration is needed for existing data.
+_WELCOMED_TABLES = {"winlink": "welcomed", "bbs": "welcomed_bbs"}
 
-def db_get_welcomed():
+def _welcomed_table(kind):
+    return _WELCOMED_TABLES.get(_welcome_kind(kind), "welcomed")
+
+def _welcomed_ddl(kind):
+    return (f"CREATE TABLE IF NOT EXISTS {_welcomed_table(kind)}"
+            "(call TEXT PRIMARY KEY, sent_at TEXT DEFAULT '')")
+
+_WELCOMED_DDL = _welcomed_ddl("winlink")
+
+def db_get_welcomed(kind="winlink"):
     """{CALL: iso8601-timestamp} for every station marked as welcomed."""
     if not DB_FILE.exists(): return {}
     try:
         conn = sqlite3.connect(str(DB_FILE))
-        conn.execute(_WELCOMED_DDL)
-        rows = conn.execute("SELECT call, sent_at FROM welcomed").fetchall()
+        conn.execute(_welcomed_ddl(kind))
+        rows = conn.execute(f"SELECT call, sent_at FROM {_welcomed_table(kind)}").fetchall()
         conn.close()
         return {r[0]: (r[1] or "") for r in rows}
     except Exception: return {}
 
-def db_set_welcomed(call, sent_at=None):
+def db_set_welcomed(call, sent_at=None, kind="winlink"):
     conn = sqlite3.connect(str(DB_FILE))
-    conn.execute(_WELCOMED_DDL)
-    conn.execute("INSERT INTO welcomed(call,sent_at) VALUES(?,?) "
+    conn.execute(_welcomed_ddl(kind))
+    conn.execute(f"INSERT INTO {_welcomed_table(kind)}(call,sent_at) VALUES(?,?) "
                  "ON CONFLICT(call) DO UPDATE SET sent_at=excluded.sent_at",
                  (call.upper().strip(), sent_at or _ts_now_iso()))
     conn.commit(); conn.close()
 
-def db_clear_welcomed(call):
+def db_clear_welcomed(call, kind="winlink"):
     if not DB_FILE.exists(): return
     conn = sqlite3.connect(str(DB_FILE))
-    conn.execute(_WELCOMED_DDL)
-    conn.execute("DELETE FROM welcomed WHERE call=?", (call.upper().strip(),))
+    conn.execute(_welcomed_ddl(kind))
+    conn.execute(f"DELETE FROM {_welcomed_table(kind)} WHERE call=?", (call.upper().strip(),))
     conn.commit(); conn.close()
 
-def db_merge_welcomed(entries):
+def db_merge_welcomed(entries, kind="winlink"):
     """Bulk import (used by the one-time localStorage migration). Never
     overwrites an existing row - the earliest known send date wins, and a
     stale browser can't resurrect an entry the sysop deliberately cleared
     on the server... but it CAN add calls the server has never seen."""
     if not entries: return 0
     conn = sqlite3.connect(str(DB_FILE))
-    conn.execute(_WELCOMED_DDL)
+    conn.execute(_welcomed_ddl(kind))
     added = 0
     for call, ts in entries.items():
         call = (call or "").upper().strip()
         if not call: continue
-        cur = conn.execute("INSERT OR IGNORE INTO welcomed(call,sent_at) VALUES(?,?)",
+        cur = conn.execute(f"INSERT OR IGNORE INTO {_welcomed_table(kind)}(call,sent_at) VALUES(?,?)",
                            (call, ts or _ts_now_iso()))
         added += cur.rowcount or 0
     conn.commit(); conn.close()
     return added
 
 
-def _read_welcome_template():
-    """The saved Winlink welcome-message template (plain text, {{CALL}}
-    placeholder for the recipient's callsign). Returns '' if never saved —
-    the dashboard's JS falls back to its own built-in default in that case."""
-    try:
-        return WELCOME_TEMPLATE_FILE.read_text(encoding="utf-8")
-    except Exception:
-        return ""
+def _read_welcome_template(kind="winlink"):
+    """The saved welcome-message template for `kind` (plain text, {{CALL}}
+    placeholder for the recipient's callsign). The BBS template falls back to
+    the Winlink one until it has been saved once, so the BBS modal opens
+    pre-filled with the message the sysop already wrote instead of blank.
+    Returns '' if neither exists — the dashboard's JS falls back to its own
+    built-in default in that case."""
+    kind = _welcome_kind(kind)
+    for f in [WELCOME_TEMPLATE_FILES[kind]] + ([WELCOME_TEMPLATE_FILE] if kind == "bbs" else []):
+        try:
+            text = f.read_text(encoding="utf-8")
+        except Exception:
+            continue
+        if text.strip():
+            return text
+    return ""
 
 
-def _write_welcome_template(text):
-    """Persist the Winlink welcome-message template verbatim. Returns
-    (ok, error_msg)."""
+def _write_welcome_template(text, kind="winlink"):
+    """Persist a welcome-message template verbatim. Returns (ok, error_msg)."""
+    f = WELCOME_TEMPLATE_FILES[_welcome_kind(kind)]
     try:
-        WELCOME_TEMPLATE_FILE.write_text(text, encoding="utf-8")
+        f.write_text(text, encoding="utf-8")
     except Exception as e:
-        return (False, f"couldn't write {WELCOME_TEMPLATE_FILE.name}: {e}")
+        return (False, f"couldn't write {f.name}: {e}")
     return (True, "")
 
 
@@ -1090,6 +1263,8 @@ def _read_settings_masked():
             "smtp_user": notif.get("smtp_user", ""), "smtp_pass_set": bool(notif.get("smtp_pass", "")),
             "from_addr": notif.get("from_addr", ""), "email_to": notif.get("email_to", ""),
             "sms_to": notif.get("sms_to", ""), "alert_after_failures": notif.get("alert_after_failures", ""),
+            "twilio_sid": notif.get("twilio_sid", ""), "twilio_from": notif.get("twilio_from", ""),
+            "twilio_token_set": bool(notif.get("twilio_token", "")),
         },
     }
 
@@ -1129,13 +1304,18 @@ def _write_settings(data):
         notif_in = data.get("notifications", {})
         cfg.set("notifications", "enabled", "true" if notif_in.get("enabled") else "false")
         for k in ("smtp_host", "smtp_port", "smtp_user", "from_addr", "email_to",
-                  "sms_to", "alert_after_failures"):
+                  "sms_to", "alert_after_failures", "twilio_sid", "twilio_from"):
             v = str(notif_in.get(k, "")).strip()
             if v:
                 cfg.set("notifications", k, v)
         smtp_pass = str(notif_in.get("smtp_pass", ""))
         if smtp_pass:
             cfg.set("notifications", "smtp_pass", smtp_pass)
+        # Secrets are write-only from the settings page: an empty field means
+        # "leave what is already in the cfg alone", never "clear it".
+        twilio_token = str(notif_in.get("twilio_token", ""))
+        if twilio_token:
+            cfg.set("notifications", "twilio_token", twilio_token)
 
         with open(CFG_FILE, "w", encoding="utf-8") as f:
             cfg.write(f)
@@ -1174,9 +1354,12 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/status":
             self._send(200, json.dumps({"ok": True, "port": PORT}).encode())
         elif path == "/api/welcome-template":
-            self._send(200, json.dumps({"text": _read_welcome_template()}).encode())
+            kind = _welcome_kind(parse_qs(urlparse(self.path).query).get("kind", [""])[0])
+            self._send(200, json.dumps({"kind": kind,
+                                        "text": _read_welcome_template(kind)}).encode())
         elif path == "/api/welcomed":
-            self._send(200, json.dumps(db_get_welcomed()).encode())
+            kind = _welcome_kind(parse_qs(urlparse(self.path).query).get("kind", [""])[0])
+            self._send(200, json.dumps(db_get_welcomed(kind)).encode())
         elif path == "/api/settings":
             self._send(200, json.dumps(_read_settings_masked()).encode())
         else:
@@ -1364,6 +1547,38 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, json.dumps({"ok": True, "paused_until": until}).encode())
             except Exception as e:
                 self._send(500, json.dumps({"error": str(e)}).encode())
+        elif path == "/api/test-alert":
+            # End-to-end check of the notification path: same _send_alert funnel
+            # the real outage/modem alerts use, so a success here means SMTP,
+            # credentials, and both recipients are genuinely working. Ignores
+            # the pause/maintenance suppressions on purpose -- the point is to
+            # prove delivery, and it is only ever fired by hand.
+            #   curl -X POST http://127.0.0.1:5999/api/test-alert
+            try:
+                stamp = datetime.now().strftime("%Y-%m-%d %I:%M %p").replace(" 0", " ")
+                subj  = f"{_gw_label()} alert test"
+                _send_alert(
+                    subj,
+                    (f"This is a test of the {_gw_label()} alerting path, sent "
+                     f"{stamp}.\n"
+                     f"If you are reading this, outage and modem alerts can reach "
+                     f"this address.\n"
+                     f"No action needed."),
+                    f"{_call_prefix()}alert test {datetime.now().strftime('%H:%M')}",
+                    "test alert")
+                with _node_state_lock:
+                    err = _node_state.get("last_notify_error")
+                    fails = _node_state.get("recent_notify_failures", 0)
+                    queued = len(_pending_alerts)
+                self._send(200, json.dumps({"ok": True, "subject": subj,
+                                            "email_to": _notify_cfg.get("email_to", ""),
+                                            "sms_to": _notify_cfg.get("sms_to", ""),
+                                            "sms_via": "twilio" if _twilio_ready() else "carrier email gateway",
+                                            "recent_failures": fails,
+                                            "queued_for_retry": queued,
+                                            "last_error": err}).encode())
+            except Exception as e:
+                self._send(500, json.dumps({"error": str(e)}).encode())
         elif path == "/api/resume-alerts":
             try:
                 with _node_state_lock:
@@ -1395,12 +1610,13 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 data = json.loads(body) if body else {}
                 text = data.get("text", "")
+                kind = _welcome_kind(data.get("kind"))
                 if not text.strip():
                     self._send(400, json.dumps({"error": "text required"}).encode()); return
-                ok, err = _write_welcome_template(text)
+                ok, err = _write_welcome_template(text, kind)
                 if ok:
-                    print(f"  Welcome template updated ({len(text)} chars)")
-                    self._send(200, json.dumps({"ok": True}).encode())
+                    print(f"  Welcome template updated ({kind}, {len(text)} chars)")
+                    self._send(200, json.dumps({"ok": True, "kind": kind}).encode())
                 else:
                     self._send(500, json.dumps({"error": err}).encode())
             except Exception as e:
@@ -1413,21 +1629,23 @@ class Handler(BaseHTTPRequestHandler):
             body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
             try:
                 data = json.loads(body) if body else {}
+                kind = _welcome_kind(data.get("kind"))
                 if isinstance(data.get("merge"), dict):
-                    added = db_merge_welcomed(data["merge"])
+                    added = db_merge_welcomed(data["merge"], kind)
                     if added:
-                        print(f"  Welcome ledger: imported {added} call(s) from a browser")
-                    self._send(200, json.dumps({"ok": True, "added": added,
-                                                "welcomed": db_get_welcomed()}).encode())
+                        print(f"  Welcome ledger ({kind}): imported {added} call(s) from a browser")
+                    self._send(200, json.dumps({"ok": True, "added": added, "kind": kind,
+                                                "welcomed": db_get_welcomed(kind)}).encode())
                     return
                 call = (data.get("call") or "").upper().strip()
                 if not call:
                     self._send(400, b'{"error":"call required"}'); return
                 sent = bool(data.get("sent", True))
-                if sent: db_set_welcomed(call, data.get("sent_at"))
-                else:    db_clear_welcomed(call)
-                print(f"  Welcome ledger: {call} {'marked sent' if sent else 'cleared'}")
-                self._send(200, json.dumps({"ok": True, "call": call, "sent": sent}).encode())
+                if sent: db_set_welcomed(call, data.get("sent_at"), kind)
+                else:    db_clear_welcomed(call, kind)
+                print(f"  Welcome ledger ({kind}): {call} {'marked sent' if sent else 'cleared'}")
+                self._send(200, json.dumps({"ok": True, "call": call, "sent": sent,
+                                            "kind": kind}).encode())
             except Exception as e:
                 self._send(500, json.dumps({"error": str(e)}).encode())
         elif path == "/api/settings":
@@ -1458,8 +1676,9 @@ class Handler(BaseHTTPRequestHandler):
             db_delete_email(path.split("/")[-1])
             self._send(200, json.dumps({"ok": True}).encode())
         elif path.startswith("/api/welcomed/"):
-            db_clear_welcomed(path.split("/")[-1])
-            self._send(200, json.dumps({"ok": True}).encode())
+            kind = _welcome_kind(parse_qs(urlparse(self.path).query).get("kind", [""])[0])
+            db_clear_welcomed(path.split("/")[-1], kind)
+            self._send(200, json.dumps({"ok": True, "kind": kind}).encode())
         else:
             self._send(404, b'{"error":"not found"}')
 

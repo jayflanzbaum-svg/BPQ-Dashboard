@@ -1,6 +1,7 @@
 # Credentials and local config
 bpq_dashboard.cfg
 welcome_template.txt
+welcome_template_bbs.txt
 
 # Local backups of the above — never tracked, whole directory ignored
 backups/
@@ -44,3 +45,4 @@ bpq_restart.log
 bpq_restart.log.*
 bpq_restart_launcher.log
 .claude/
+dashboard_server.log.*

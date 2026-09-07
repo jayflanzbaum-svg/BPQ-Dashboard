@@ -125,13 +125,34 @@ from_addr = REPLACE_ME_FROM_ADDRESS
 # Where to send the detailed email.
 email_to = REPLACE_ME_EMAIL
 
-# Where to send a short SMS. Uses your cell carrier's email-to-
-# SMS gateway — look up yours. Common US carriers:
-#   Verizon:  yournumber@vtext.com
-#   AT&T:     yournumber@txt.att.net
-#   T-Mobile: yournumber@tmomail.net
-# Leave blank to disable SMS and send email only.
-sms_to = REPLACE_ME@vtext.com
+# Where to send a short SMS. Leave blank to disable SMS entirely
+# and send email only. The format depends on which delivery method
+# you configure below:
+#   Twilio (recommended):  +15551234567
+#   Carrier gateway:       5551234567@vtext.com
+sms_to = REPLACE_ME
+
+# --- SMS delivery ----------------------------------------------------------
+# Two ways to send the short SMS, chosen automatically:
+#
+#  1. Twilio (recommended). Set all three values below and sms_to becomes a
+#     plain phone number in E.164 form, e.g. +15551234567.
+#  2. Carrier email-to-SMS gateway (legacy fallback, used when any Twilio
+#     value is blank). sms_to is then an address like 5551234567@vtext.com.
+#
+# The gateways are being retired and should not be relied on for alerting:
+# AT&T's shut down in June 2025, T-Mobile's @tmomail.net is effectively gone,
+# and Verizon's @vtext.com is scheduled to close 2027-03-31 and already drops
+# much of its traffic to spam filtering. The dangerous part is the failure
+# mode -- the sending server accepts the message and reports success while the
+# carrier discards it silently, so a dead SMS channel looks identical to a
+# working one in bpq_notifications.log. Twilio returns a real status.
+#
+# Twilio credentials: console.twilio.com -> Account Info (Account SID and
+# Auth Token), and a purchased sending number for twilio_from.
+twilio_sid =
+twilio_token =
+twilio_from =
 
 # Number of consecutive failed probes before declaring an outage
 # and sending the first alert. At 60-second probe interval this
