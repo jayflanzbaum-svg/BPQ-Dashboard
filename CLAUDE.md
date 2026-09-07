@@ -47,7 +47,7 @@ ast.parse(src)
 fns = re.findall(r'^def (\w+)', src, re.MULTILINE)
 print(fns)
 ```
-Required top-level functions: `parse_debug`, `parse_cms_access`, `parse_connect_log`, `parse_bbs_log`, `parse_bpq_date`, `load_manual_bbs_users`, `load_email_overrides`, `fetch_bbs_users`, `email_cell`, `winlink_cell`, `pct`, `db_open`, `db_load`, `db_save`, `build_html`, `main`
+Required top-level functions: `parse_debug`, `parse_cms_access`, `parse_connect_log`, `parse_bbs_log`, `parse_bpq_date`, `load_manual_bbs_users`, `load_email_overrides`, `fetch_bbs_users`, `email_cell`, `winlink_cell`, `welcome_cell`, `pct`, `db_open`, `db_load`, `db_save`, `build_html`, `main`
 
 ## HTML generation approach
 `build_html()` returns one giant Python f-string containing the complete HTML page including inline CSS and JavaScript. All CSS uses `{{` and `}}` (double-braced) to escape the f-string. All JS uses `{{` and `}}` too. This means f-string expressions like `{variable}` work normally but any literal `{` or `}` in CSS/JS must be doubled.

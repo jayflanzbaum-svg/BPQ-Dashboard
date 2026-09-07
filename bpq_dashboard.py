@@ -798,6 +798,25 @@ def winlink_cell(call: str) -> str:
             f"style='color:#8b5cf6;vertical-align:middle;text-decoration:none'>{env}</a></td>")
 
 
+def welcome_cell(call: str, kind: str = "winlink") -> str:
+    """Return a table cell with the welcomed check/cross toggle and a pencil
+    that opens the welcome-message composer. `kind` picks which ledger and
+    which saved template the row is wired to — "winlink" for the gateway
+    table, "bbs" for the BBS table — so the two can be tracked and worded
+    independently for a station that appears in both."""
+    return (f"<td style='text-align:center;white-space:nowrap'>"
+            f"<span class='wlc-status' id='wlc-{kind}-{call}' data-call='{call}' data-kind='{kind}' "
+            f"onclick=\"toggleWelcomed('{call}','{kind}')\" style='cursor:pointer'></span>"
+            f"<button onclick=\"openWelcome('{call}','{kind}')\" title='Compose welcome message' "
+            f"style='background:none;border:none;cursor:pointer;color:#64748b;padding:2px;margin-left:4px;"
+            f"vertical-align:middle;opacity:.6' onmouseover=\"this.style.opacity=1\" onmouseout=\"this.style.opacity=.6\">"
+            f"<svg xmlns='http://www.w3.org/2000/svg' width='13' height='13' viewBox='0 0 24 24' "
+            f"fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'>"
+            f"<path d='M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7'/>"
+            f"<path d='M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z'/></svg>"
+            f"</button></td>")
+
+
 def pct(a, b):
     return int(100 * a / b) if b else 0
 
@@ -896,15 +915,23 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
                node_users: list = None,
                lists_meta: dict = None,
                node_state: dict = None,
-               welcomed: dict = None) -> str:
+               welcomed: dict = None,
+               welcomed_bbs: dict = None) -> str:
     if email_overrides is None:
         email_overrides = {}
     if welcomed is None:
         welcomed = {}
+    if welcomed_bbs is None:
+        welcomed_bbs = {}
     # Baked into the page so the "welcomed" check marks render correctly even
     # when this HTML is opened with no dashboard server reachable (a synced
     # copy, another machine). The JS re-syncs from /api/welcomed when it can.
-    welcomed_json = json.dumps({str(k).upper(): (v or True) for k, v in welcomed.items()})
+    # Two independent ledgers: the Winlink welcome and the BBS welcome are
+    # different messages, so a station in both tables tracks them separately.
+    welcomed_json = json.dumps({
+        "winlink": {str(k).upper(): (v or True) for k, v in welcomed.items()},
+        "bbs":     {str(k).upper(): (v or True) for k, v in welcomed_bbs.items()},
+    })
     if node_stats is None:
         node_stats = {}
     if node_ports is None:
@@ -1095,7 +1122,6 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
         dates_active = all_dates
         last_active  = all_dates[-1] if all_dates else (parse_bpq_date(last_con) if last_con else "")
         last_active_h = last_active if last_active else (f"<span style='color:#94a3b8;font-size:.8em'>{last_con}</span>" if last_con else "—")
-        email        = (gc.get("email","") if gc else "")
         call_h = f"<a href='https://www.qrz.com/db/{call}' target='_blank' style='color:inherit;text-decoration:none' title='QRZ page'>{call}</a>" if gc else call
         bbs_table_rows += (
             f"<tr data-call='{call}' data-dates='{','.join(dates_active)}'>"
@@ -1108,8 +1134,8 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
             f"<td style='text-align:center' data-v='{last_active}'>{last_active_h}</td>"
             f"<td style='text-align:center' data-v='{connects_sort}'>{connects_val}</td>"
             f"<td style='font-size:.8em' data-v='{msgs_str}'>{msgs_str}</td>"
-            f"{email_cell(email, call)}"
-            f"<td style='color:#22c55e'>&#10003;</td></tr>"
+            f"{winlink_cell(call)}"
+            f"{welcome_cell(call, 'bbs')}</tr>"
         )
 
     # gateway rows — with distance
@@ -1179,17 +1205,7 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
             f"<td style='text-align:center' data-v='{msgs_count}'>{msgs_count if msgs_count else '—'}</td>"
             f"<td style='text-align:right;font-size:.8em' data-v='{total_bytes}'>{data_str}</td>"
             f"{winlink_cell(call)}"
-            f"<td style='text-align:center;white-space:nowrap'>"
-            f"<span class='wlc-status' id='wlc-{call}' onclick=\"toggleWelcomed('{call}')\" "
-            f"style='cursor:pointer'></span>"
-            f"<button onclick=\"openWelcome('{call}')\" title='Compose welcome message' "
-            f"style='background:none;border:none;cursor:pointer;color:#64748b;padding:2px;margin-left:4px;"
-            f"vertical-align:middle;opacity:.6' onmouseover=\"this.style.opacity=1\" onmouseout=\"this.style.opacity=.6\">"
-            f"<svg xmlns='http://www.w3.org/2000/svg' width='13' height='13' viewBox='0 0 24 24' "
-            f"fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'>"
-            f"<path d='M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7'/>"
-            f"<path d='M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z'/></svg>"
-            f"</button></td></tr>"
+            f"{welcome_cell(call, 'winlink')}</tr>"
         )
 
     # events as JS-filterable objects
@@ -2225,8 +2241,8 @@ body.dark #wlc-text,body.dark #em-input{{background:#0f172a;border-color:#334155
       <th class="sort" data-col="6" onclick="sortBbs(this)">Last Active</th>
       <th class="sort" data-col="7" onclick="sortBbs(this)">Connects</th>
       <th class="sort" data-col="8" onclick="sortBbs(this)">Messages</th>
-      <th>Email</th>
-      <th>Status</th>
+      <th>Winlink</th>
+      <th>Welcome</th>
     </tr>
     <tbody id="bbs-tbody">{bbs_table_rows}</tbody>
   </table>
@@ -2280,7 +2296,7 @@ body.dark #wlc-text,body.dark #em-input{{background:#0f172a;border-color:#334155
 <div id="wlc-modal" style="display:none;position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,.5);z-index:9999;align-items:center;justify-content:center">
   <div style="background:#fff;border-radius:14px;padding:28px 32px;min-width:440px;max-width:600px;box-shadow:0 20px 60px rgba(0,0,0,.3)">
     <div style="font-weight:700;font-size:1rem;margin-bottom:4px">Welcome message — <span id="wlc-call" style="color:#8b5cf6;font-family:'JetBrains Mono',monospace"></span></div>
-    <div style="font-size:.8rem;color:#64748b;margin-bottom:12px">Edit and copy to send via Winlink. Use <code>{{{{CALL}}}}</code> anywhere you want the recipient's callsign inserted.</div>
+    <div style="font-size:.8rem;color:#64748b;margin-bottom:12px">Editing the <b id="wlc-kind">Winlink</b> template &middot; edit and copy to send. Use <code>{{{{CALL}}}}</code> anywhere you want the recipient's callsign inserted. &ldquo;Save as template&rdquo; only changes this one &mdash; the Winlink and BBS templates are kept separately.</div>
     <textarea id="wlc-text" rows="20" style="width:100%;padding:12px 14px;border:1.5px solid #e2e8f0;border-radius:8px;font-size:.85rem;font-family:'JetBrains Mono',monospace;outline:none;box-sizing:border-box;margin-bottom:10px;resize:vertical;line-height:1.5" onfocus="this.style.borderColor='#8b5cf6'" onblur="this.style.borderColor='#e2e8f0'"></textarea>
     <div id="wlc-status" style="font-size:.8rem;min-height:1.2em;margin-bottom:14px;color:#22c55e"></div>
     <div style="display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap">
@@ -2332,11 +2348,29 @@ body.dark #wlc-text,body.dark #em-input{{background:#0f172a;border-color:#334155
       <label for="set-smtp-pass">SMTP password</label><input id="set-smtp-pass" type="password" placeholder="(unchanged)">
       <label for="set-from-addr">From address</label><input id="set-from-addr">
       <label for="set-email-to">Alert email to</label><input id="set-email-to">
-      <label for="set-sms-to">Alert SMS to</label><input id="set-sms-to" placeholder="number@carrier-gateway.com">
+      <label for="set-sms-to">Alert SMS to</label><input id="set-sms-to" placeholder="+15551234567">
+      <label for="set-twilio-sid">Twilio SID</label><input id="set-twilio-sid" placeholder="AC… — leave blank to use a carrier gateway">
+      <label for="set-twilio-token">Twilio token</label><input id="set-twilio-token" type="password" placeholder="(unchanged)">
+      <label for="set-twilio-from">Twilio from</label><input id="set-twilio-from" placeholder="+15551234567">
       <label for="set-alert-after">Fails before alert</label><input id="set-alert-after" type="number" min="1" placeholder="3">
+      <div style="grid-column:1/-1;font-size:.72rem;line-height:1.55;color:#64748b;background:#f8fafc;border:1px solid #e2e8f0;border-left:3px solid #8b5cf6;border-radius:6px;padding:10px 12px">
+        <strong style="color:#334155">SMS alerts &mdash; consent</strong><br>
+        By entering a mobile number above, you consent to receive automated SMS alerts from this
+        packet radio node about node and modem outages and recoveries. Message frequency varies
+        with node status &mdash; typically a few messages per week. Message and data rates may
+        apply. Reply STOP to unsubscribe or HELP for help. Clear the number and save to stop alerts.
+      </div>
+      <div style="grid-column:1/-1;font-size:.72rem;line-height:1.5;color:#94a3b8">
+        With all three Twilio values set, alerts are sent as real carrier SMS and
+        <em>Alert SMS to</em> is a plain number such as +15551234567. Leave any of them blank and
+        SMS falls back to a carrier email-to-SMS gateway, where <em>Alert SMS to</em> is an address
+        such as 5551234567@vtext.com. Those gateways are being retired and fail silently &mdash;
+        the sending server reports success and the carrier discards the message &mdash; so Twilio
+        is strongly preferred for anything you actually rely on.
+      </div>
     </div>
 
-    <div style="font-size:.78rem;color:#64748b;margin-bottom:14px">Full-stack restart and modem-monitoring config are more advanced — edit <code>bpq_dashboard.cfg</code>'s <code>[restart]</code> / <code>[modem:*]</code> sections directly (see <code>bpq_dashboard.cfg.example</code>). Want to edit the default <a href="#" onclick="closeSettings();openWelcome('');return false" style="color:#8b5cf6">welcome message template</a>?</div>
+    <div style="font-size:.78rem;color:#64748b;margin-bottom:14px">Full-stack restart and modem-monitoring config are more advanced — edit <code>bpq_dashboard.cfg</code>'s <code>[restart]</code> / <code>[modem:*]</code> sections directly (see <code>bpq_dashboard.cfg.example</code>). Want to edit a default welcome message template &mdash; <a href="#" onclick="closeSettings();openWelcome('','winlink');return false" style="color:#8b5cf6">Winlink</a> or <a href="#" onclick="closeSettings();openWelcome('','bbs');return false" style="color:#3b82f6">BBS</a>?</div>
 
     <div id="settings-status" style="font-size:.8rem;min-height:1.2em;margin-bottom:10px"></div>
     <div style="display:flex;gap:10px;justify-content:flex-end">
@@ -3038,6 +3072,19 @@ document.addEventListener('keydown', e => {{
 
 // ── Welcome message modal ────────────────────────────────────────────────────
 let _wlcCall = '';
+// Which ledger + template the modal is currently working with: 'winlink' (the
+// Winlink User Detail table) or 'bbs' (the BBS User Detail table). The two are
+// deliberately independent — same starting text, separately editable, and
+// separately tracked — so a station that appears in both tables can be
+// welcomed to each in turn without one marking the other as done.
+let _wlcKind = 'winlink';
+
+const WLC_KINDS = {{
+  winlink: {{label: 'Winlink', color: '#8b5cf6', subject: 'Welcome to {HOME_CALL} gateway'}},
+  bbs:     {{label: 'BBS',     color: '#3b82f6', subject: 'Welcome to the {HOME_CALL} BBS'}}
+}};
+
+function _wlcK(kind) {{ return WLC_KINDS[kind] ? kind : 'winlink'; }}
 
 // Built-in default, used until the sysop saves their own template (or if
 // the dashboard server is unreachable when the saved one would otherwise
@@ -3048,45 +3095,51 @@ const DEFAULT_WELCOME_TEMPLATE =
   'No need to reply — just wanted to make sure you knew this was here.\\n\\n' +
   '73,\\n{OP_CALL} {HOME_CALL}';
 
-let WELCOME_TEMPLATE = DEFAULT_WELCOME_TEMPLATE;
+// One template per kind. Until the BBS template has been saved once, the
+// server hands back the Winlink text for it, so the BBS composer opens with
+// the message already written rather than blank — then they diverge.
+let WELCOME_TEMPLATES = {{winlink: DEFAULT_WELCOME_TEMPLATE, bbs: DEFAULT_WELCOME_TEMPLATE}};
 
 async function loadWelcomeTemplate() {{
-  try {{
-    const r = await fetch(API + '/api/welcome-template');
-    if(r.ok) {{
-      const d = await r.json();
-      if(d.text && d.text.trim()) WELCOME_TEMPLATE = d.text;
-    }}
-  }} catch(e) {{ /* dashboard server not running — keep built-in default */ }}
+  for (const kind of Object.keys(WLC_KINDS)) {{
+    try {{
+      const r = await fetch(API + '/api/welcome-template?kind=' + kind);
+      if(r.ok) {{
+        const d = await r.json();
+        if(d.text && d.text.trim()) WELCOME_TEMPLATES[kind] = d.text;
+      }}
+    }} catch(e) {{ /* dashboard server not running — keep built-in default */ }}
+  }}
 }}
 loadWelcomeTemplate();
 
-function buildWelcomeMsg(call) {{
-  return WELCOME_TEMPLATE.split('{{{{CALL}}}}').join(call);
+function buildWelcomeMsg(call, kind) {{
+  return WELCOME_TEMPLATES[_wlcK(kind)].split('{{{{CALL}}}}').join(call);
 }}
 
 async function saveAsTemplate() {{
   const ta   = document.getElementById('wlc-text');
   const stat = document.getElementById('wlc-status');
   if(!ta) return;
+  const kind = _wlcK(_wlcKind);
   // The textarea currently shows the call already substituted in (that's
   // what openWelcome() puts there) — put the {{CALL}} placeholder back in
   // its place so the saved template still personalizes for future
   // recipients instead of hardcoding whoever this modal happened to be
   // open for.
   const text = _wlcCall ? ta.value.split(_wlcCall).join('{{{{CALL}}}}') : ta.value;
-  stat.textContent = 'Saving template…';
+  stat.textContent = 'Saving ' + WLC_KINDS[kind].label + ' template…';
   stat.style.color = '#94a3b8';
   try {{
     const r = await fetch(API + '/api/welcome-template', {{
       method: 'POST',
       headers: {{'Content-Type': 'application/json'}},
-      body: JSON.stringify({{text}})
+      body: JSON.stringify({{text: text, kind: kind}})
     }});
     if(r.ok) {{
-      WELCOME_TEMPLATE = text;
-      ta.value = buildWelcomeMsg(_wlcCall);
-      stat.textContent = '✓ Saved as the default template for future messages';
+      WELCOME_TEMPLATES[kind] = text;
+      ta.value = _wlcCall ? buildWelcomeMsg(_wlcCall, kind) : text;
+      stat.textContent = '✓ Saved as the default ' + WLC_KINDS[kind].label + ' template for future messages';
       stat.style.color = '#22c55e';
     }} else {{
       let msg = '';
@@ -3103,41 +3156,53 @@ async function saveAsTemplate() {{
 const _svgCheck = `<svg xmlns='http://www.w3.org/2000/svg' width='15' height='15' viewBox='0 0 24 24' fill='none' stroke='#22c55e' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'><polyline points='20 6 9 17 4 12'/></svg>`;
 const _svgX = `<svg xmlns='http://www.w3.org/2000/svg' width='15' height='15' viewBox='0 0 24 24' fill='none' stroke='#ef4444' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'><line x1='18' y1='6' x2='6' y2='18'/><line x1='6' y1='6' x2='18' y2='18'/></svg>`;
 
-function _wlcIcon(sent) {{
+function _wlcIcon(sent, kind) {{
+  const what = WLC_KINDS[_wlcK(kind)].label;
   return sent
-    ? `<span style="vertical-align:middle" title="Welcomed \\u2014 click to unmark">${{_svgCheck}}</span>`
-    : `<span style="vertical-align:middle" title="Not yet welcomed \\u2014 click to mark as sent">${{_svgX}}</span>`;
+    ? `<span style="vertical-align:middle" title="${{what}} welcome sent \\u2014 click to unmark">${{_svgCheck}}</span>`
+    : `<span style="vertical-align:middle" title="No ${{what}} welcome yet \\u2014 click to mark as sent">${{_svgX}}</span>`;
 }}
 
-// Who has already been welcomed. This lives in the server's SQLite DB, not in
-// the browser — the old localStorage version silently lost the entire record
-// the moment the dashboard was opened on a different machine or browser
-// profile. WELCOMED is baked in at build time so the check marks are correct
-// even for a copy of this file opened straight off disk with no server
+// Who has already been welcomed, per kind. This lives in the server's SQLite
+// DB, not in the browser — the old localStorage version silently lost the
+// entire record the moment the dashboard was opened on a different machine or
+// browser profile. WELCOMED is baked in at build time so the check marks are
+// correct even for a copy of this file opened straight off disk with no server
 // reachable; refreshWelcomed() then re-syncs it live, and every toggle is
 // written back through the API.
 let WELCOMED = {welcomed_json};
 
+function _wlcLedger(kind) {{
+  const k = _wlcK(kind);
+  if (!WELCOMED[k]) WELCOMED[k] = {{}};
+  return WELCOMED[k];
+}}
+
 function _wlcRender() {{
   document.querySelectorAll('.wlc-status').forEach(el => {{
-    el.innerHTML = _wlcIcon(!!WELCOMED[el.id.replace('wlc-','')]);
+    const kind = el.dataset.kind || 'winlink';
+    const call = el.dataset.call || '';
+    el.innerHTML = _wlcIcon(!!_wlcLedger(kind)[call], kind);
   }});
 }}
 
 async function refreshWelcomed() {{
-  try {{
-    const r = await fetch(API + '/api/welcomed');
-    if(!r.ok) return;
-    WELCOMED = await r.json();
-    _wlcRender();
-    migrateLocalWelcomed();
-  }} catch(e) {{ /* server unreachable — keep the state baked into the page */ }}
+  for (const kind of Object.keys(WLC_KINDS)) {{
+    try {{
+      const r = await fetch(API + '/api/welcomed?kind=' + kind);
+      if(!r.ok) continue;
+      WELCOMED[kind] = await r.json();
+    }} catch(e) {{ /* server unreachable — keep the state baked into the page */ }}
+  }}
+  _wlcRender();
+  migrateLocalWelcomed();
 }}
 
 // One-time rescue of the old per-browser ledger: any `wlc-sent-*` keys still
 // sitting in this browser get pushed up to the server (which keeps whatever it
 // already has and only adds calls it has never seen), then deleted locally so
-// this runs exactly once per browser.
+// this runs exactly once per browser. Those keys predate the BBS column, so
+// they belong to the Winlink ledger.
 async function migrateLocalWelcomed() {{
   const legacy = {{}};
   for (let i = 0; i < localStorage.length; i++) {{
@@ -3149,11 +3214,11 @@ async function migrateLocalWelcomed() {{
     const r = await fetch(API + '/api/welcomed', {{
       method: 'POST',
       headers: {{'Content-Type': 'application/json'}},
-      body: JSON.stringify({{merge: legacy}})
+      body: JSON.stringify({{merge: legacy, kind: 'winlink'}})
     }});
     if(!r.ok) return;
     const d = await r.json();
-    if (d.welcomed) {{ WELCOMED = d.welcomed; _wlcRender(); }}
+    if (d.welcomed) {{ WELCOMED.winlink = d.welcomed; _wlcRender(); }}
     Object.keys(legacy).forEach(c => localStorage.removeItem('wlc-sent-' + c));
     console.log('Welcome ledger: imported ' + Object.keys(legacy).length +
                 ' call(s) from this browser (' + (d.added || 0) + ' new to the server).');
@@ -3167,40 +3232,49 @@ function initWelcomeStatus() {{
 
 // Writes through to the server. Returns true on success; on failure the icon is
 // rolled back and the caller says so, rather than quietly persisting nowhere.
-async function setWelcomed(call, sent) {{
-  const el   = document.getElementById('wlc-' + call);
-  const prev = WELCOMED[call];
-  if (sent) WELCOMED[call] = new Date().toISOString(); else delete WELCOMED[call];
-  if (el) el.innerHTML = _wlcIcon(sent);
+async function setWelcomed(call, sent, kind) {{
+  kind = _wlcK(kind);
+  const led  = _wlcLedger(kind);
+  const el   = document.getElementById('wlc-' + kind + '-' + call);
+  const prev = led[call];
+  if (sent) led[call] = new Date().toISOString(); else delete led[call];
+  if (el) el.innerHTML = _wlcIcon(sent, kind);
   try {{
     const r = await fetch(API + '/api/welcomed', {{
       method: 'POST',
       headers: {{'Content-Type': 'application/json'}},
-      body: JSON.stringify({{call: call, sent: sent}})
+      body: JSON.stringify({{call: call, sent: sent, kind: kind}})
     }});
     if(!r.ok) throw new Error('http ' + r.status);
     return true;
   }} catch(e) {{
-    if (prev === undefined) delete WELCOMED[call]; else WELCOMED[call] = prev;
-    if (el) el.innerHTML = _wlcIcon(!!WELCOMED[call]);
+    if (prev === undefined) delete led[call]; else led[call] = prev;
+    if (el) el.innerHTML = _wlcIcon(!!led[call], kind);
     return false;
   }}
 }}
 
-async function toggleWelcomed(call) {{
-  const ok = await setWelcomed(call, !WELCOMED[call]);
+async function toggleWelcomed(call, kind) {{
+  kind = _wlcK(kind);
+  const ok = await setWelcomed(call, !_wlcLedger(kind)[call], kind);
   if (!ok) alert('Could not save \\u2014 the dashboard server is not reachable.\\n\\n' +
                  'Welcome status is stored on the node now, so open the dashboard ' +
                  'through it (refresh.bat, or http://<node-ip>:5999) to change it.');
 }}
 
-function openWelcome(call) {{
-  // call === '' (from the Settings page's template link) opens the raw
+function openWelcome(call, kind) {{
+  // call === '' (from the Settings page's template links) opens the raw
   // template for editing, with the {{{{CALL}}}} placeholder left intact
   // rather than substituted for a specific recipient.
+  _wlcKind = _wlcK(kind);
   _wlcCall = call || '';
-  document.getElementById('wlc-call').textContent = call || '(default template)';
-  document.getElementById('wlc-text').value = call ? buildWelcomeMsg(call) : WELCOME_TEMPLATE;
+  const meta = WLC_KINDS[_wlcKind];
+  const callEl = document.getElementById('wlc-call');
+  callEl.textContent  = call || '(default template)';
+  callEl.style.color  = meta.color;
+  document.getElementById('wlc-kind').textContent = meta.label;
+  document.getElementById('wlc-text').value =
+    call ? buildWelcomeMsg(call, _wlcKind) : WELCOME_TEMPLATES[_wlcKind];
   document.getElementById('wlc-status').textContent = '';
   document.getElementById('wlc-modal').style.display = 'flex';
 }}
@@ -3226,9 +3300,9 @@ function copyWelcome() {{
 function sendViaWinlink() {{
   if (!_wlcCall) return;
   const body = document.getElementById('wlc-text').value;
-  const subj = 'Welcome to {HOME_CALL} gateway';
+  const subj = WLC_KINDS[_wlcK(_wlcKind)].subject;
   // Same BPQ-Alt-Webmail compose deep link as the envelope icon in the
-  // Winlink User Detail table (see winlink_cell()) \u2014 opens/reuses the
+  // detail tables (see winlink_cell()) — opens/reuses the
   // 'bpq-alt-webmail' window with the compose form pre-filled, instead of
   // a mailto: link (which has no registered handler in this setup and
   // silently did nothing).
@@ -3237,14 +3311,14 @@ function sendViaWinlink() {{
   window.open(href, 'bpq-alt-webmail');
 
   const stat = document.getElementById('wlc-status');
-  stat.innerHTML = '\\u2713 Opening BPQ Alt Webmail\u2026';
+  stat.innerHTML = '\\u2713 Opening BPQ Alt Webmail…';
   stat.style.color = '#8b5cf6';
 }}
 
 async function markWelcomed() {{
   if (!_wlcCall) return;
   const stat = document.getElementById('wlc-status');
-  const ok = await setWelcomed(_wlcCall, true);
+  const ok = await setWelcomed(_wlcCall, true, _wlcKind);
   if (ok) {{
     stat.textContent = '\\u2713 Marked as sent';
     stat.style.color = '#22c55e';
@@ -3282,6 +3356,9 @@ async function openSettings() {{
     document.getElementById('set-from-addr').value = notif.from_addr || '';
     document.getElementById('set-email-to').value = notif.email_to || '';
     document.getElementById('set-sms-to').value = notif.sms_to || '';
+    document.getElementById('set-twilio-sid').value = notif.twilio_sid || '';
+    document.getElementById('set-twilio-from').value = notif.twilio_from || '';
+    document.getElementById('set-twilio-token').placeholder = notif.twilio_token_set ? '(unchanged)' : '';
     document.getElementById('set-alert-after').value = notif.alert_after_failures || '';
   }} catch(e) {{
     stat.textContent = '✗ Cannot reach server (http://127.0.0.1:5999) — open via refresh.bat';
@@ -3311,7 +3388,9 @@ async function saveSettings() {{
       smtp_host: v('set-smtp-host'), smtp_port: v('set-smtp-port'),
       smtp_user: v('set-smtp-user'), smtp_pass: v('set-smtp-pass'),
       from_addr: v('set-from-addr'), email_to: v('set-email-to'),
-      sms_to: v('set-sms-to'), alert_after_failures: v('set-alert-after')
+      sms_to: v('set-sms-to'), alert_after_failures: v('set-alert-after'),
+      twilio_sid: v('set-twilio-sid'), twilio_token: v('set-twilio-token'),
+      twilio_from: v('set-twilio-from')
     }}
   }};
   try {{
@@ -4505,15 +4584,17 @@ def main():
     # welcome note. Server-side (SQLite) rather than per-browser localStorage,
     # so the record survives opening the dashboard on a different machine.
     welcomed = {}
+    welcomed_bbs = {}
     try:
         import sqlite3 as _sq
         _conn = _sq.connect(str(script_dir / "bpq_history.db"))
-        _conn.execute("CREATE TABLE IF NOT EXISTS welcomed(call TEXT PRIMARY KEY, sent_at TEXT DEFAULT '')")
-        for row in _conn.execute("SELECT call, sent_at FROM welcomed"):
-            welcomed[row[0]] = row[1] or ""
+        for _tbl, _dest in (("welcomed", welcomed), ("welcomed_bbs", welcomed_bbs)):
+            _conn.execute(f"CREATE TABLE IF NOT EXISTS {_tbl}(call TEXT PRIMARY KEY, sent_at TEXT DEFAULT '')")
+            for row in _conn.execute(f"SELECT call, sent_at FROM {_tbl}"):
+                _dest[row[0]] = row[1] or ""
         _conn.close()
-        if welcomed:
-            print(f"  Welcome ledger loaded: {len(welcomed)} station(s)")
+        if welcomed or welcomed_bbs:
+            print(f"  Welcome ledger loaded: {len(welcomed)} Winlink, {len(welcomed_bbs)} BBS station(s)")
     except Exception as e:
         print(f"  Could not load welcome ledger from DB: {e}")
     # Build metadata about the list fetch for the freshness pill.
@@ -4533,7 +4614,8 @@ def main():
                       node_users=node_users,
                       lists_meta=lists_meta,
                       node_state=node_state,
-                      welcomed=welcomed)
+                      welcomed=welcomed,
+                      welcomed_bbs=welcomed_bbs)
 
     # Save updated history to DB before writing HTML
     print("\nSaving history database...")
