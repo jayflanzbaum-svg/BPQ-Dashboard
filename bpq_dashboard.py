@@ -544,6 +544,12 @@ def parse_connect_log(files, s: Stats):
                     s.bbs_callers[call] = {"connects":0,"modes":set(),"grid":""}
                 s.bbs_callers[call]["connects"] += 1
                 s.bbs_callers[call]["modes"].add(mode)
+                # Node port (-8) = node user (apps, NODES, onward connects);
+                # anything else (-1 BBS appl, NETROM to -1) = straight to the BBS.
+                # A node caller who then types BBS also gets "bbs" from
+                # parse_bbs_log's Incoming Connect line.
+                s.bbs_callers[call].setdefault("access", set()).add(
+                    "node" if dest == f"{HOME_CALL}-8" else "bbs")
                 s.record_active(call, local_date)
 
 
@@ -647,11 +653,12 @@ def parse_bbs_log(files, s: Stats):
                 inbound_b2      = False
                 inbound_msgs_rx = 0
                 inbound_msgs_tx = 0
+                entry = s.bbs_callers.setdefault(
+                    last_incoming, {"connects": 0, "modes": set(), "grid": ""})
+                entry.setdefault("access", set()).add("bbs")
                 # Capture the RF frequency BPQ logs for this inbound connect
                 # (Hz). NETROM node connects have no Freq field → group(3) None.
                 if ic.group(3):
-                    entry = s.bbs_callers.setdefault(
-                        last_incoming, {"connects": 0, "modes": set(), "grid": ""})
                     entry.setdefault("freqs", set()).add(int(ic.group(3)))
 
             # B2 forwarding protocol detection on inbound sessions.
@@ -1025,7 +1032,7 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
             f"<div style='white-space:nowrap'>{mode_tags(cv['modes'])}</div></div>"
         )
     if not caller_rows:
-        caller_rows = "<div style='color:#94a3b8;font-size:.8rem;padding:8px 0'>No Guest BBS users in this period.</div>"
+        caller_rows = "<div style='color:#94a3b8;font-size:.8rem;padding:8px 0'>No guest users in this period.</div>"
 
     # Inbound forwarder rows
     top_fwd = sorted(inbound_forwarders.items(), key=lambda x: x[1]["connects"], reverse=True)[:9]
@@ -1123,10 +1130,21 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
         last_active  = all_dates[-1] if all_dates else (parse_bpq_date(last_con) if last_con else "")
         last_active_h = last_active if last_active else (f"<span style='color:#94a3b8;font-size:.8em'>{last_con}</span>" if last_con else "—")
         call_h = f"<a href='https://www.qrz.com/db/{call}' target='_blank' style='color:inherit;text-decoration:none' title='QRZ page'>{call}</a>" if gc else call
+        # Access path: Node = connected to {HOME_CALL}-8 (node apps, NODES, etc.),
+        # BBS = reached the BBS program. Empty for callers whose ConnectLog
+        # rotated away before access tracking existed.
+        access     = cv.get("access", set())
+        access_val = " + ".join(a.capitalize() if a == "node" else a.upper()
+                                for a in ("node", "bbs") if a in access)
+        access_h   = " ".join(
+            f"<span class='tag {'ta' if a == 'node' else 'tn'}'>{a.capitalize() if a == 'node' else a.upper()}</span>"
+            for a in ("node", "bbs") if a in access
+        ) or "<span style='color:#94a3b8' title='Connected before node/BBS tracking began'>&mdash;</span>"
         bbs_table_rows += (
             f"<tr data-call='{call}' data-dates='{','.join(dates_active)}'>"
             f"<td style='font-weight:600' data-v='{call}'>{call_h}</td>"
             f"<td data-v='{role_val}'>{role_tag}</td>"
+            f"<td data-v='{access_val or 'zzz'}'>{access_h}</td>"
             f"<td style='color:#8b949e;font-size:.8em' data-v='{loc.lower()}'>{loc}</td>"
             f"<td style='color:#8b949e;font-size:.8em' data-v='{dist_sort}'>{dist_h}</td>"
             f"<td data-v='{mode_sort_val}'>{modes_h}</td>"
@@ -1189,7 +1207,7 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
         # (Winlink) but also connect directly to the BBS, vs. pure Winlink-only clients.
         _is_bbs_user = call in s.bbs_callers
         _bbs_user_h = (
-            "<span style='color:#22c55e;font-weight:600' title='Also connects to the BBS directly — see BBS User Detail'>&#10003; Yes</span>"
+            "<span style='color:#22c55e;font-weight:600' title='Also connects to the node or BBS directly — see User Detail'>&#10003; Yes</span>"
             if _is_bbs_user else "<span style='color:#94a3b8'>&mdash;</span>"
         )
         gw_rows += (
@@ -1218,13 +1236,13 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
         last = dates[-1] if dates else today_iso
         cv   = s.bbs_callers.get(call, {})
         last_con = cv.get("last_connect","")
-        body = f"First time seen on your BBS."
+        body = f"First time seen on your node/BBS."
         if last_con:
             body += f" Last connect: {last_con}."
         events_list.append({
             "type":  "info",
             "date":  last,
-            "title": f"New guest BBS user: {call}",
+            "title": f"New guest user: {call}",
             "body":  body
         })
     # Crashes — skip the very first (normal startup)
@@ -2137,14 +2155,14 @@ body.dark #wlc-text,body.dark #em-input{{background:#0f172a;border-color:#334155
     <div class="kpi-sub">Personal · Bulletins · NTS Traffic</div>
   </div>
   <div class="kpi kpi-blue">
-    <div class="kpi-label">Guest BBS Users</div>
+    <div class="kpi-label">Guest Users</div>
     <div class="kpi-value" id="kv-bbs" data-total="{n_bbs_callers}">{n_bbs_callers}</div>
-    <div class="kpi-sub">Humans browsing / using your BBS</div>
+    <div class="kpi-sub">Humans using your node &amp; BBS</div>
   </div>
   <div class="kpi kpi-orange">
-    <div class="kpi-label">Partner BBS Users</div>
+    <div class="kpi-label">Partner Users</div>
     <div class="kpi-value" id="kv-fwd" data-total="{n_inbound_forwarders}">{n_inbound_forwarders}</div>
-    <div class="kpi-sub">Peer BBSs exchanging mail with you</div>
+    <div class="kpi-sub">Peer nodes &amp; BBSs exchanging mail with you</div>
   </div>
   <div class="kpi kpi-purple">
     <div class="kpi-label">Winlink Gateway Users</div>
@@ -2167,16 +2185,16 @@ body.dark #wlc-text,body.dark #em-input{{background:#0f172a;border-color:#334155
   <div class="map-tb">
     <span class="sl">Station map</span>
     <button class="fb fa"        id="ba" onclick="setF('all')">All stations</button>
-    <button class="fb"           id="bb" onclick="setF('guest')">Guest BBS</button>
-    <button class="fb"           id="bc" onclick="setF('partner')">Partner BBS</button>
+    <button class="fb"           id="bb" onclick="setF('guest')">Guest</button>
+    <button class="fb"           id="bc" onclick="setF('partner')">Partner</button>
     <button class="fb"           id="bd" onclick="setF('gw')">Gateway</button>
     <button class="fb"           id="map-exp-btn" onclick="toggleMapExpand()" style="margin-left:auto">&#x26F6; Expand</button>
   </div>
   <div id="map"></div>
   <div class="map-leg">
     <div class="li"><div class="ld" style="background:#e05a00;border:2px solid #ff9f43"></div>Home ({HOME_CALL}-8)</div>
-    <div class="li"><div class="ld" style="background:#3b82f6;border:2px solid #93c5fd"></div>Guest BBS User</div>
-    <div class="li"><div class="ld" style="background:#f97316;border:2px solid #fed7aa"></div>Partner BBS User</div>
+    <div class="li"><div class="ld" style="background:#3b82f6;border:2px solid #93c5fd"></div>Guest User</div>
+    <div class="li"><div class="ld" style="background:#f97316;border:2px solid #fed7aa"></div>Partner User</div>
     <div class="li"><div class="ld" style="background:#8b5cf6;border:2px solid #c4b5fd"></div>Winlink Gateway User</div>
     <div class="li"><div class="ld" style="background:#64748b;border:2px solid #cbd5e1"></div>Multiple roles</div>
     <div class="li" style="margin-left:auto;font-style:italic">Locations via QRZ XML API &middot; click markers for details</div>
@@ -2210,12 +2228,12 @@ body.dark #wlc-text,body.dark #em-input{{background:#0f172a;border-color:#334155
 
 <div class="g2" style="align-items:stretch">
   <div class="card" style="display:flex;flex-direction:column">
-    <div class="sl">Guest BBS users</div>
-    <div style="font-size:.75rem;color:#94a3b8;margin-bottom:10px">Humans connecting to browse or use the BBS &mdash; no B2 mail forwarding protocol detected</div>
+    <div class="sl">Guest Users</div>
+    <div style="font-size:.75rem;color:#94a3b8;margin-bottom:10px">Humans connecting to your node or BBS &mdash; no B2 mail forwarding protocol detected</div>
     <div id="caller-rows" style="flex:1">{caller_rows}</div>
   </div>
   <div class="card" style="display:flex;flex-direction:column">
-    <div class="sl">Partner BBS users</div>
+    <div class="sl">Partner Users</div>
     <div style="font-size:.75rem;color:#94a3b8;margin-bottom:10px">Peer BBSs calling you to exchange mail via B2 protocol &mdash; msgs shown as rcvd / sent</div>
     <div style="flex:1">{inbound_fwd_rows}</div>
   </div>
@@ -2228,19 +2246,20 @@ body.dark #wlc-text,body.dark #em-input{{background:#0f172a;border-color:#334155
 </div>
 
 <div class="card" style="margin-bottom:16px">
-  <div class="sl">BBS User Detail</div>
-  <div style="font-size:.75rem;color:#94a3b8;margin-bottom:10px">All stations that connected to your BBS &mdash; Guest = human user, Partner = peer BBS forwarding mail</div>
+  <div class="sl">User Detail</div>
+  <div style="font-size:.75rem;color:#94a3b8;margin-bottom:10px">All stations that connected to your node or BBS &mdash; Guest = human user, Partner = peer BBS forwarding mail &middot; Access: Node = {HOME_CALL}-8 node, BBS = reached the BBS</div>
   <table id="bbs-table">
     <tr>
       <th class="sort" data-col="0" onclick="sortBbs(this)">Callsign</th>
       <th class="sort" data-col="1" onclick="sortBbs(this)">Role</th>
-      <th class="sort" data-col="2" onclick="sortBbs(this)">Location</th>
-      <th class="sort" data-col="3" onclick="sortBbs(this)">Distance</th>
-      <th class="sort" data-col="4" onclick="sortBbs(this)">Mode</th>
-      <th class="sort" data-col="5" onclick="sortBbs(this)">Bands</th>
-      <th class="sort" data-col="6" onclick="sortBbs(this)">Last Active</th>
-      <th class="sort" data-col="7" onclick="sortBbs(this)">Connects</th>
-      <th class="sort" data-col="8" onclick="sortBbs(this)">Messages</th>
+      <th class="sort" data-col="2" onclick="sortBbs(this)">Access</th>
+      <th class="sort" data-col="3" onclick="sortBbs(this)">Location</th>
+      <th class="sort" data-col="4" onclick="sortBbs(this)">Distance</th>
+      <th class="sort" data-col="5" onclick="sortBbs(this)">Mode</th>
+      <th class="sort" data-col="6" onclick="sortBbs(this)">Bands</th>
+      <th class="sort" data-col="7" onclick="sortBbs(this)">Last Active</th>
+      <th class="sort" data-col="8" onclick="sortBbs(this)">Connects</th>
+      <th class="sort" data-col="9" onclick="sortBbs(this)">Messages</th>
       <th>Winlink</th>
       <th>Welcome</th>
     </tr>
@@ -2254,7 +2273,7 @@ body.dark #wlc-text,body.dark #em-input{{background:#0f172a;border-color:#334155
   <table id="gw-table">
     <tr>
       <th class="sort" data-col="0" onclick="sortGw(this)">Callsign</th>
-      <th class="sort" data-col="1" onclick="sortGw(this)">BBS User</th>
+      <th class="sort" data-col="1" onclick="sortGw(this)">Node/BBS User</th>
       <th class="sort" data-col="2" onclick="sortGw(this)">Location</th>
       <th class="sort" data-col="3" onclick="sortGw(this)">Distance</th>
       <th class="sort" data-col="4" onclick="sortGw(this)">Mode</th>
@@ -2531,7 +2550,7 @@ function sortBbs(th){{
   th.classList.add(_bbsSortAsc?'asc':'desc');
   const tbody=document.getElementById('bbs-tbody');
   const rows=Array.from(tbody.querySelectorAll('tr'));
-  const num=col===3||col===5||col===7;  // Distance, Bands (min freq) and Connects numeric; Last Active sorts as ISO text
+  const num=col===4||col===6||col===8;  // Distance, Bands (min freq) and Connects numeric; Last Active sorts as ISO text
   rows.sort((a,b)=>{{
     const av=a.cells[col]?.dataset?.v??a.cells[col]?.textContent??'';
     const bv=b.cells[col]?.dataset?.v??b.cells[col]?.textContent??'';
@@ -4061,6 +4080,7 @@ def db_open(script_dir: Path):
     for table, col, defval in [("bbs_callers", "first_seen", "''"),
                                ("bbs_callers", "last_seen", "''"),
                                ("bbs_callers", "freqs", "''"),
+                               ("bbs_callers", "access", "''"),
                                ("gateway_users", "freqs", "''")]:
         try:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} TEXT DEFAULT {defval}")
@@ -4076,11 +4096,12 @@ def db_load(conn, s: Stats):
     for row in c.execute("SELECT * FROM bbs_callers"):
         call = row["call"]
         db_freqs = {int(x) for x in (row["freqs"] or "").split(",") if x}
+        db_access = set((row["access"] or "").split(",")) - {""}
         if call not in s.bbs_callers:
             s.bbs_callers[call] = {
                 "connects": row["connects"], "grid": row["grid"] or "",
                 "modes": set((row["modes"] or "").split(",")) - {""},
-                "freqs": db_freqs
+                "freqs": db_freqs, "access": db_access
             }
         else:
             e = s.bbs_callers[call]
@@ -4088,6 +4109,7 @@ def db_load(conn, s: Stats):
             e["modes"].update((row["modes"] or "").split(",")); e["modes"].discard("")
             if not e.get("grid") and row["grid"]: e["grid"] = row["grid"]
             e.setdefault("freqs", set()).update(db_freqs)
+            e.setdefault("access", set()).update(db_access)
         if row["is_partner"]: s.inbound_b2_calls.add(call)
 
     for row in c.execute("SELECT * FROM bbs_msgs"):
@@ -4179,8 +4201,9 @@ def db_save(conn, s: Stats):
         dates     = sorted(s.station_dates.get(call, set()))
         last_seen = dates[-1] if dates else today
         freqs_str = ",".join(str(f) for f in sorted(cv.get("freqs", set())) if f)
-        c.execute("""INSERT INTO bbs_callers(call,connects,is_partner,modes,grid,first_seen,last_seen,freqs)
-                     VALUES(?,?,?,?,?,?,?,?)
+        access_str = ",".join(sorted(cv.get("access", set())))
+        c.execute("""INSERT INTO bbs_callers(call,connects,is_partner,modes,grid,first_seen,last_seen,freqs,access)
+                     VALUES(?,?,?,?,?,?,?,?,?)
                      ON CONFLICT(call) DO UPDATE SET
                        connects=MAX(connects,excluded.connects),
                        is_partner=excluded.is_partner,
@@ -4188,9 +4211,10 @@ def db_save(conn, s: Stats):
                        grid=CASE WHEN excluded.grid!='' THEN excluded.grid ELSE grid END,
                        first_seen=CASE WHEN first_seen='' THEN excluded.first_seen ELSE first_seen END,
                        last_seen=MAX(last_seen,excluded.last_seen),
-                       freqs=CASE WHEN excluded.freqs!='' THEN excluded.freqs ELSE freqs END""",
+                       freqs=CASE WHEN excluded.freqs!='' THEN excluded.freqs ELSE freqs END,
+                       access=CASE WHEN excluded.access!='' THEN excluded.access ELSE access END""",
                   (call, cv["connects"], is_p, modes_str, cv.get("grid",""),
-                   today, last_seen, freqs_str))
+                   today, last_seen, freqs_str, access_str))
 
     for call, md in s.inbound_b2_msgs.items():
         c.execute("""INSERT INTO bbs_msgs(call,received,sent) VALUES(?,?,?)
@@ -4438,8 +4462,13 @@ def main():
 
     # Filter out self/rms/system callsigns from the BBS table — these are not
     # real BBS users (they're our own callsigns or BPQ-internal pseudonyms).
+    # The operator's own call (OP_CALL) is kept: the sysop logging in from the
+    # field is a real node/BBS session worth seeing, unlike the station's own
+    # auto-connects under HOME_CALL.
     _filtered_out = []
     for call in list(s.bbs_callers.keys()):
+        if strip_ssid(call) == OP_CALL:
+            continue
         bucket = classify_call(call, fwd_partners, bpq_users,
                                cfg_self_calls, cfg_system_calls)
         if bucket in ("self", "rms", "system"):
@@ -4451,7 +4480,7 @@ def main():
     # Detect new guest BBS users (not seen in any previous run)
     for call in list(s.bbs_callers.keys()):
         base = strip_ssid(call)
-        if base not in s.inbound_b2_calls and base not in known_before:
+        if base not in s.inbound_b2_calls and base not in known_before and base != OP_CALL:
             s.new_bbs_guests.add(base)
     if s.new_bbs_guests:
         print(f"  New guest BBS users: {sorted(s.new_bbs_guests)}")
