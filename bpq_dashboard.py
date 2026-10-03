@@ -403,11 +403,11 @@ def parse_cms_access(files, s: Stats):
     def freq_to_mode(freq_hz: int) -> str:
         if freq_hz == 0:
             return ""
-        if 1_800_000 <= freq_hz <= 30_000_000:
-            return "VARA HF"
         if freq_hz > 30_000_000:
-            return "VARA FM"
-        return "VARA HF"  # default — almost always HF for Winlink
+            # VHF/UHF is ambiguous: the 2m AX.25 1200bd port and the VARA FM
+            # port both report here. ConnectLog supplies the real mode.
+            return ""
+        return "VARA HF"  # HF gateway port is VARA-only
 
     for fp in files:
         m = re.search(r"(\d{8})", os.path.basename(fp))
@@ -463,12 +463,12 @@ def parse_cms_access(files, s: Stats):
             if srm and current_call and not current_call.startswith(HOME_CALL):
                 freq_hz = int(srm.group(1))
                 mode    = freq_to_mode(freq_hz)
-                if mode:
-                    base = strip_ssid(current_call)
-                    if base in s.gateway_users:
+                base    = strip_ssid(current_call)
+                if base in s.gateway_users:
+                    if mode:
                         s.gateway_users[base]["modes"].add(mode)
-                        if freq_hz > 0:
-                            s.gateway_users[base].setdefault("freqs", set()).add(freq_hz)
+                    if freq_hz > 0:
+                        s.gateway_users[base].setdefault("freqs", set()).add(freq_hz)
 
             gm = GRID_RE.search(line)
             if gm and current_call:
@@ -524,6 +524,14 @@ def parse_connect_log(files, s: Stats):
                 # before midnight UTC (= late evening local) lands in the
                 # correct local-day bucket.
                 local_date = _bpq_utc_to_local_date6(file_date, cm.group(1))
+                # AX.25 gateway sessions are logged the other way round:
+                # "Call from N4SFL-10 to K4ANL Mode AX.25". Credit the mode to
+                # the remote user rather than dropping it as an own connect.
+                if cm.group(2) in GATEWAY_PORTS:
+                    base = strip_ssid(dest)
+                    if base in s.gateway_users:
+                        s.gateway_users[base].setdefault("modes", set()).add(mode)
+                    continue
                 # Skip own auto-connects
                 if call in (HOME_CALL,):
                     continue
@@ -827,15 +835,36 @@ def welcome_cell(call: str, kind: str = "winlink") -> str:
 def pct(a, b):
     return int(100 * a / b) if b else 0
 
-def mode_tags(modes: set) -> str:
+def resolve_modes(modes, freqs=()) -> set:
+    """Resolve the bare "VARA" that ConnectLog writes for BOTH the VARA HF and
+    VARA FM ports into the specific mode, using the station's connect
+    frequencies: HF-only → VARA HF, VHF/UHF-only → VARA FM. A bare VARA is
+    dropped when a specific VARA mode is already known, and left as plain
+    "VARA" when the frequencies are missing or span both (can't tell)."""
+    modes = set(modes)
+    if "VARA" not in modes:
+        return modes
+    modes.discard("VARA")
+    if modes & {"VARA HF", "VARA FM"}:
+        return modes
+    hf  = any(0 < hz <= 30_000_000 for hz in freqs)
+    vhf = any(hz > 30_000_000 for hz in freqs)
+    if hf and not vhf:
+        modes.add("VARA HF")
+    elif vhf and not hf:
+        modes.add("VARA FM")
+    else:
+        modes.add("VARA")
+    return modes
+
+def mode_tags(modes: set, freqs=()) -> str:
     mp = {
         "VARA HF": "tv",
         "VARA FM": "tv2",
         "NETROM":  "tn",
         "AX.25":   "ta",
     }
-    # Upgrade any bare VARA to VARA HF
-    normalized = {"VARA HF" if m == "VARA" else m for m in modes}
+    normalized = resolve_modes(modes, freqs)
     parts = []
     for m in sorted(normalized):
         cls = mp.get(m, "tw")
@@ -994,10 +1023,10 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
     # mode bars
     mc: dict = {}
     for cv in s.bbs_callers.values():
-        for m in cv["modes"]:
+        for m in resolve_modes(cv["modes"], cv.get("freqs", ())):
             mc[m] = mc.get(m, 0) + cv["connects"]
     max_mc = max(mc.values()) if mc else 1
-    mcol = {"VARA HF":"#1a9e5c","VARA HF":"#1a9e5c","NETROM":"#1f6feb","AX.25":"#e3b341"}
+    mcol = {"VARA HF":"#1a9e5c","VARA FM":"#f97316","NETROM":"#1f6feb","AX.25":"#e3b341"}
     mode_bars_parts = []
     for m, cnt in sorted(mc.items(), key=lambda x: x[1], reverse=True):
         col = mcol.get(m, "#8957e5")
@@ -1029,7 +1058,7 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
             f"<div class='bl'>{call}</div>"
             f"<div class='bt'><div class='bf' style='width:{w}%;background:#3b82f6'></div></div>"
             f"<div class='bc'>{cv['connects']}</div>"
-            f"<div style='white-space:nowrap'>{mode_tags(cv['modes'])}</div></div>"
+            f"<div style='white-space:nowrap'>{mode_tags(cv['modes'], cv.get('freqs', ()))}</div></div>"
         )
     if not caller_rows:
         caller_rows = "<div style='color:#94a3b8;font-size:.8rem;padding:8px 0'>No guest users in this period.</div>"
@@ -1052,7 +1081,7 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
             f"<div class='bl'>{call}</div>"
             f"<div class='bt'><div class='bf' style='width:{w}%;background:#f97316'></div></div>"
             f"<div class='bc'>{cv['connects']}</div>"
-            f"<div style='white-space:nowrap'>{mode_tags(cv['modes'])}</div>"
+            f"<div style='white-space:nowrap'>{mode_tags(cv['modes'], cv.get('freqs', ()))}</div>"
             f"{f'<div style=\"font-size:.72em;color:#94a3b8;margin-left:4px\">{msg_str}</div>' if msg_str else ''}"
             f"</div>"
         )
@@ -1114,8 +1143,8 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
                 dist_sort = mi
             except Exception:
                 pass
-        modes_h      = mode_tags(cv.get("modes", set()))
-        mode_sort_val = " ".join(sorted(cv.get("modes", set())))
+        modes_h      = mode_tags(cv.get("modes", set()), cv.get("freqs", ()))
+        mode_sort_val = " ".join(sorted(resolve_modes(cv.get("modes", set()), cv.get("freqs", ()))))
         bands_h      = band_tags(cv.get("freqs", set()))
         band_sort_val = freqs_sort_val(cv.get("freqs", set()))
         msgs_d       = s.inbound_b2_msgs.get(base, {})
@@ -1163,12 +1192,10 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
         grid  = gv.get("grid","—") or "—"
         cli   = gv.get("client","") or ""
         cli_h = f"<span class='tag tw'>{cli.replace('RMS Express','RMS Exp')}</span>" if cli else "—"
-        modes = gv.get("modes", set())
-        # If we have specific VARA HF or VARA FM, drop the generic "VARA" fallback
-        specific = {m for m in modes if m in ("VARA HF", "VARA FM")}
-        display_modes = specific if specific else modes
+        # Resolve ConnectLog's bare "VARA" to HF/FM from the session frequencies
+        modes = resolve_modes(gv.get("modes", set()), gv.get("freqs", ()))
         mode_parts = []
-        for m in sorted(display_modes):
+        for m in sorted(modes):
             cls = _gw_mode_cls.get(m, "tw")
             mode_parts.append(f"<span class='tag {cls}'>{m}</span>")
         mode_h = " ".join(mode_parts) if mode_parts else "—"
