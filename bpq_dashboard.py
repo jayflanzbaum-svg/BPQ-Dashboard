@@ -3202,11 +3202,18 @@ async function saveAsTemplate() {{
 const _svgCheck = `<svg xmlns='http://www.w3.org/2000/svg' width='15' height='15' viewBox='0 0 24 24' fill='none' stroke='#22c55e' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'><polyline points='20 6 9 17 4 12'/></svg>`;
 const _svgX = `<svg xmlns='http://www.w3.org/2000/svg' width='15' height='15' viewBox='0 0 24 24' fill='none' stroke='#ef4444' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'><line x1='18' y1='6' x2='6' y2='18'/><line x1='6' y1='6' x2='18' y2='18'/></svg>`;
 
-function _wlcIcon(sent, kind) {{
-  const what = WLC_KINDS[_wlcK(kind)].label;
-  return sent
-    ? `<span style="vertical-align:middle" title="${{what}} welcome sent \\u2014 click to unmark">${{_svgCheck}}</span>`
-    : `<span style="vertical-align:middle" title="No ${{what}} welcome yet \\u2014 click to mark as sent">${{_svgX}}</span>`;
+// A station that came in through the gateway and already got the Winlink
+// welcome has been contacted, so its BBS row shows the check too — the sysop
+// doesn't need to send it a second, BBS-specific note. The ledgers themselves
+// stay separate: this only changes what the BBS row displays.
+function _wlcIcon(call, kind) {{
+  kind = _wlcK(kind);
+  const what = WLC_KINDS[kind].label;
+  if (_wlcLedger(kind)[call])
+    return `<span style="vertical-align:middle" title="${{what}} welcome sent \\u2014 click to unmark">${{_svgCheck}}</span>`;
+  if (kind === 'bbs' && _wlcLedger('winlink')[call])
+    return `<span style="vertical-align:middle;opacity:.75" title="Already welcomed as a Winlink user (clear it in the Winlink table) \\u2014 click to also mark a BBS welcome as sent">${{_svgCheck}}</span>`;
+  return `<span style="vertical-align:middle" title="No ${{what}} welcome yet \\u2014 click to mark as sent">${{_svgX}}</span>`;
 }}
 
 // Who has already been welcomed, per kind. This lives in the server's SQLite
@@ -3228,7 +3235,7 @@ function _wlcRender() {{
   document.querySelectorAll('.wlc-status').forEach(el => {{
     const kind = el.dataset.kind || 'winlink';
     const call = el.dataset.call || '';
-    el.innerHTML = _wlcIcon(!!_wlcLedger(kind)[call], kind);
+    el.innerHTML = _wlcIcon(call, kind);
   }});
 }}
 
@@ -3281,10 +3288,9 @@ function initWelcomeStatus() {{
 async function setWelcomed(call, sent, kind) {{
   kind = _wlcK(kind);
   const led  = _wlcLedger(kind);
-  const el   = document.getElementById('wlc-' + kind + '-' + call);
   const prev = led[call];
   if (sent) led[call] = new Date().toISOString(); else delete led[call];
-  if (el) el.innerHTML = _wlcIcon(sent, kind);
+  _wlcRender();  // all rows: a Winlink change also flips that call's BBS row
   try {{
     const r = await fetch(API + '/api/welcomed', {{
       method: 'POST',
@@ -3295,7 +3301,7 @@ async function setWelcomed(call, sent, kind) {{
     return true;
   }} catch(e) {{
     if (prev === undefined) delete led[call]; else led[call] = prev;
-    if (el) el.innerHTML = _wlcIcon(!!led[call], kind);
+    _wlcRender();
     return false;
   }}
 }}
