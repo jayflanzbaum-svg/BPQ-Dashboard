@@ -1236,6 +1236,95 @@ def _write_welcome_template(text, kind="winlink"):
     return (True, "")
 
 
+# ── Sending a welcome through BPQ32's own WebMail ────────────────────────────
+# The welcome composer can drop the same message into a station's BBS mailbox
+# (addressed to plain CALL) and its Winlink inbox (CALL@WINLINK.ORG, which the
+# BBS hands to its RMS forwarding partner) in one click. Both go through the
+# WebMail form at /WebMail/NewMsg, exactly as if typed in by hand. From
+# 127.0.0.1 BPQ32 signs WebMail straight in as the BBS sysop call, so no
+# credentials are needed; every GET of /WebMail opens a new session key.
+WEBMAIL_BASE   = "http://127.0.0.1:8010"
+_WM_KEY_RE     = None
+_WM_SENT_RE    = None
+_WM_CALL_RE    = None
+
+def _wm_res():
+    global _WM_KEY_RE, _WM_SENT_RE, _WM_CALL_RE
+    import re
+    if _WM_KEY_RE is None:
+        _WM_KEY_RE  = re.compile(r"/WebMail/\w+\?(W[0-9A-F]{8})")
+        # One row of a WebMail message list: "<a href=/WebMail/WM?Wkey&4721>  4721</a> 23-Oct PF ..."
+        _WM_SENT_RE = re.compile(r"<a href=/WebMail/WM\?W[0-9A-F]{8}&(\d+)>\s*\d+</a>([^\r\n<]*)")
+        _WM_CALL_RE = re.compile(r"^[A-Z0-9]{3,7}(-\d{1,2})?$")
+    return _WM_KEY_RE, _WM_SENT_RE, _WM_CALL_RE
+
+def _wm_session():
+    """Open a WebMail session and return its key, or raise with a reason."""
+    key_re, _, _ = _wm_res()
+    html = urlopen(WEBMAIL_BASE + "/WebMail", timeout=5).read().decode("utf-8", errors="replace")
+    m = key_re.search(html)
+    if not m:
+        raise RuntimeError("BPQ32 WebMail did not open a session (login page? "
+                           "it only auto-signs-in from 127.0.0.1)")
+    return m.group(1)
+
+def _wm_sent(key):
+    """{msg_number: list-row text} for the sysop's 'My Sent' list."""
+    _, sent_re, _ = _wm_res()
+    html = urlopen(f"{WEBMAIL_BASE}/WebMail/WMfromMe?{key}", timeout=5).read().decode("utf-8", errors="replace")
+    return {int(n): row for n, row in sent_re.findall(html)}
+
+def _wm_post_message(key, to, subject, body):
+    """POST one personal message through the WebMail input form. The form is
+    multipart (it has attachment inputs), so it is rebuilt field for field,
+    empty file inputs included, the way a browser submits it."""
+    boundary = "----bpqdash" + base64.b16encode(os.urandom(8)).decode()
+    parts = []
+    for name, value in (("To", to), ("Subj", subject), ("Type", "P"), ("BID", ""),
+                        ("Msg", body.replace("\r\n", "\n").replace("\n", "\r\n")),
+                        ("Send", "Send")):
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n')
+    for name in ("myFile[]", "myFile2[]", "myFile3[]"):
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"; filename=""\r\n'
+                     f'Content-Type: application/octet-stream\r\n\r\n\r\n')
+    data = ("".join(parts) + f"--{boundary}--\r\n").encode("utf-8")
+    req = Request(f"{WEBMAIL_BASE}/WebMail/EMSave?{key}", data=data, method="POST",
+                  headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    urlopen(req, timeout=10).read()
+
+def send_welcome_both(call, subject, body):
+    """Send `body` to CALL on the BBS and CALL@WINLINK.ORG. Each copy is
+    confirmed by finding a new message to that call in 'My Sent' afterwards —
+    BPQ32 answers the form with the same redirect whether it saved anything
+    or not, so the HTTP status alone proves nothing.
+
+    Returns {"bbs": {...}, "winlink": {...}}, each {"ok", "to", "msg"|"error"}.
+    """
+    import re
+    results = {}
+    key = _wm_session()
+    for kind, to in (("bbs", call), ("winlink", f"{call}@WINLINK.ORG")):
+        res = {"to": to, "ok": False}
+        try:
+            before = _wm_sent(key)
+            _wm_post_message(key, to, subject, body)
+            after  = _wm_sent(_wm_session())
+            word   = re.compile(r"(?<![A-Z0-9-])" + re.escape(call) + r"(?![A-Z0-9-])")
+            new    = [n for n, row in after.items()
+                      if n not in before and word.search(row.upper())
+                      and (("@WINLINK" in row.upper()) == (kind == "winlink"))]
+            if new:
+                res.update(ok=True, msg=max(new))
+            else:
+                res["error"] = "BPQ32 accepted the form but no new message to " + to + " appeared in My Sent"
+        except Exception as e:
+            res["error"] = f"{type(e).__name__}: {e}"
+        print(f"  Welcome send ({kind}) to {to}: "
+              + (f"ok, msg #{res['msg']}" if res["ok"] else f"FAILED - {res['error']}"))
+        results[kind] = res
+    return results
+
+
 def _read_settings_masked():
     """Current bpq_dashboard.cfg contents for the Settings page. Station
     fields are returned plaintext; password fields are reduced to a
@@ -1620,6 +1709,31 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self._send(500, json.dumps({"error": err}).encode())
             except Exception as e:
+                self._send(500, json.dumps({"error": str(e)}).encode())
+        elif path == "/api/send-welcome":
+            # Send one welcome to both the station's BBS mailbox and its
+            # Winlink inbox, then mark each ledger for the copy that was
+            # confirmed sent. Body: {call, subject, body}.
+            raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            data = {}
+            try:
+                data = json.loads(raw) if raw else {}
+                call = (data.get("call") or "").upper().strip()
+                subj = (data.get("subject") or "").strip()
+                text = data.get("body") or ""
+                if not _wm_res()[2].match(call):
+                    self._send(400, json.dumps({"error": f"not a callsign: {call!r}"}).encode()); return
+                if not subj or not text.strip():
+                    self._send(400, b'{"error":"subject and body required"}'); return
+                results = send_welcome_both(call, subj, text)
+                for kind, res in results.items():
+                    if res["ok"]:
+                        db_set_welcomed(call, None, kind)
+                        print(f"  Welcome ledger ({kind}): {call} marked sent")
+                self._send(200, json.dumps({"ok": all(r["ok"] for r in results.values()),
+                                            "call": call, "results": results}).encode())
+            except Exception as e:
+                print(f"  Welcome send to {data.get('call', '?') if isinstance(data, dict) else '?'} failed: {e}")
                 self._send(500, json.dumps({"error": str(e)}).encode())
         elif path == "/api/welcomed":
             # Mark/unmark a gateway user as having been sent the welcome

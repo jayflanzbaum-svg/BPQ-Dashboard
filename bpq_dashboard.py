@@ -2348,6 +2348,7 @@ body.dark #wlc-text,body.dark #em-input{{background:#0f172a;border-color:#334155
     <div style="display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap">
       <button onclick="closeWelcome()" style="padding:8px 18px;border:1px solid #e2e8f0;border-radius:8px;background:#fff;cursor:pointer;font-size:.9rem">Cancel</button>
       <button onclick="saveAsTemplate()" style="padding:8px 22px;border:1px solid #8b5cf6;border-radius:8px;background:#fff;color:#8b5cf6;cursor:pointer;font-size:.9rem;font-weight:600">Save as template</button>
+      <button id="wlc-send-both" onclick="sendWelcomeBoth()" title="Send this message to the station's BBS mailbox and its Winlink inbox, and mark both welcomes as sent" style="padding:8px 22px;border:none;border-radius:8px;background:#0ea5e9;color:#fff;cursor:pointer;font-size:.9rem;font-weight:600">Send to BBS + Winlink</button>
       <button onclick="sendViaWinlink()" style="padding:8px 22px;border:none;border-radius:8px;background:#8b5cf6;color:#fff;cursor:pointer;font-size:.9rem;font-weight:600">Send via Winlink</button>
       <button onclick="copyWelcome()" style="padding:8px 22px;border:none;border-radius:8px;background:#6366f1;color:#fff;cursor:pointer;font-size:.9rem;font-weight:600">Copy to clipboard</button>
       <button onclick="markWelcomed()" style="padding:8px 22px;border:none;border-radius:8px;background:#22c55e;color:#fff;cursor:pointer;font-size:.9rem;font-weight:600">Mark as sent</button>
@@ -3365,6 +3366,51 @@ function sendViaWinlink() {{
   const stat = document.getElementById('wlc-status');
   stat.innerHTML = '\\u2713 Opening BPQ Alt Webmail…';
   stat.style.color = '#8b5cf6';
+}}
+
+// One message, two copies: the server posts it through BPQ32's WebMail to
+// CALL (held in the BBS mailbox) and CALL@WINLINK.ORG (forwarded to the
+// station's Winlink inbox), checks each landed in My Sent, and marks the BBS
+// and Winlink ledgers for whichever copies it could confirm.
+async function sendWelcomeBoth() {{
+  if (!_wlcCall) return;
+  const call = _wlcCall;
+  const body = document.getElementById('wlc-text').value;
+  const subj = WLC_KINDS[_wlcK(_wlcKind)].subject;
+  const stat = document.getElementById('wlc-status');
+  const btn  = document.getElementById('wlc-send-both');
+  if (!body.trim()) return;
+  if (!confirm('Send this message to ' + call + ' on the BBS and to ' + call +
+               '@WINLINK.ORG?\\n\\nSubject: ' + subj)) return;
+  btn.disabled = true;
+  stat.textContent = 'Sending\\u2026';
+  stat.style.color = '#64748b';
+  try {{
+    const r = await fetch(API + '/api/send-welcome', {{
+      method: 'POST',
+      headers: {{'Content-Type': 'application/json'}},
+      body: JSON.stringify({{call: call, subject: subj, body: body}})
+    }});
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || ('http ' + r.status));
+    const now = new Date().toISOString();
+    const lines = [];
+    for (const kind of ['bbs', 'winlink']) {{
+      const res = d.results[kind];
+      if (res.ok) _wlcLedger(kind)[call] = now;
+      lines.push(WLC_KINDS[kind].label + ': ' +
+                 (res.ok ? '\\u2713 msg #' + res.msg : '\\u2717 ' + res.error));
+    }}
+    _wlcRender();
+    stat.innerHTML = lines.map(l => l.replace(/</g, '&lt;')).join('<br>');
+    stat.style.color = d.ok ? '#22c55e' : '#ef4444';
+    if (d.ok) setTimeout(closeWelcome, 2000);
+  }} catch(e) {{
+    stat.textContent = '\\u2717 Not sent \\u2014 ' + e.message;
+    stat.style.color = '#ef4444';
+  }} finally {{
+    btn.disabled = false;
+  }}
 }}
 
 async function markWelcomed() {{
