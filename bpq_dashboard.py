@@ -3326,6 +3326,10 @@ function openWelcome(call, kind) {{
   callEl.textContent  = call || '(default template)';
   callEl.style.color  = meta.color;
   document.getElementById('wlc-kind').textContent = meta.label;
+  // Send to BBS + Winlink is for User Detail (BBS) rows only — the
+  // gateway users the Winlink table lists already have "Send via Winlink".
+  document.getElementById('wlc-send-both').style.display =
+    (call && _wlcKind === 'bbs') ? '' : 'none';
   document.getElementById('wlc-text').value =
     call ? buildWelcomeMsg(call, _wlcKind) : WELCOME_TEMPLATES[_wlcKind];
   document.getElementById('wlc-status').textContent = '';
