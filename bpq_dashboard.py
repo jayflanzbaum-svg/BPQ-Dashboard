@@ -1534,6 +1534,19 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
                                   .strftime("%I:%M %p").lstrip("0"))
         except Exception:
             _stack_stopped_txt = ""
+    # Restart Direwolf alone — offered whenever a Direwolf modem is monitored,
+    # not only when one is marked down, since a wedged Direwolf can still have a
+    # live process. /api/restart-modem with force stops it first.
+    _has_direwolf = any((_st or {}).get("type", "direwolf") != "vara"
+                        for _st in (node_state.get("modems") or {}).values())
+    _dw_menu_item = (
+        '<div class="split-menu-item" role="menuitem" tabindex="0" '
+        'onclick="restartDirewolfOnly()">'
+          '<div class="split-menu-label">Restart Direwolf</div>'
+          '<div class="split-menu-sub">Packet modem only · VARA and BPQ32 '
+          'stay up · ~10 sec</div>'
+        '</div>'
+    ) if _has_direwolf else ""
     if _stack_stopped_at:
         _stack_ctl = (
             '<button class="ports-chip" id="stack-chip" '
@@ -1550,6 +1563,7 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
               'title="Restart or shut down the whole BPQ stack">'
               '\u23fb Stack<span class="caret">\u25b8</span></button>'
               '<div class="split-menu stack-menu" id="stack-menu" role="menu">'
+                + _dw_menu_item +
                 '<div class="split-menu-item" role="menuitem" tabindex="0" '
                 "onclick=\"stackAction('restart')\">"
                   '<div class="split-menu-label">Restart BPQ Stack</div>'
@@ -2867,6 +2881,30 @@ async function restartModem(){{
     }}
   }}catch(e){{}}
   if(btn){{ btn.disabled = false; btn.textContent = 'Relaunch Direwolf'; }}
+}}
+
+// Stack menu: restart Direwolf even if it still looks up (stops it first).
+async function restartDirewolfOnly(){{
+  stackCloseMenu();
+  if(!confirm('Restart Direwolf only?\\n\\nStops the packet modem and relaunches it. ' +
+              'BPQ32, VARA and everything else stay up.')) return;
+  const c = document.getElementById('stack-chip');
+  const orig = c ? c.innerHTML : '';
+  if(c){{ c.disabled = true; c.textContent = 'Restarting Direwolf...'; }}
+  try{{
+    const r = await fetch('/api/restart-modem', {{
+      method:'POST', headers:{{'Content-Type':'application/json'}},
+      body: JSON.stringify({{force: true}})
+    }});
+    if(r.ok){{
+      if(c){{ c.textContent = 'Direwolf relaunched — checking...'; }}
+      setTimeout(()=>location.reload(), 12000);
+      return;
+    }}
+    const j = await r.json().catch(()=>({{}}));
+    alert('Direwolf restart failed: ' + (j.error || r.status));
+  }}catch(e){{ alert('Direwolf restart failed: ' + e); }}
+  if(c){{ c.disabled = false; c.innerHTML = orig; }}
 }}
 
 // \u2500\u2500 Stack control: start / restart / shut down \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500

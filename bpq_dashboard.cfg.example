@@ -154,6 +154,26 @@ twilio_sid =
 twilio_token =
 twilio_from =
 
+# --- Text-message commands ---------------------------------------------------
+# Reply to an alert text to act on the node from your phone:
+#   DW 1234       restart Direwolf only (stops a wedged instance first)
+#   STACK 1234    full BPQ stack restart
+#   STATUS 1234   node / modem / Windows-session state
+# (1234 = your command_pin; case doesn't matter.) Before either restart, a
+# disconnected Windows session (Remote Desktop closed) is reattached to the
+# console, since modems relaunched into a disconnected session have no audio.
+# The node polls for your reply every 30s, so no port-forward is needed:
+#   - carrier gateway: your reply lands as email in from_addr's mailbox; read
+#     over IMAP with smtp_user/smtp_pass. imap_host defaults to smtp_host with
+#     smtp. -> imap. (smtp.gmail.com -> imap.gmail.com).
+#   - Twilio: your reply is read from Twilio's message log for twilio_from.
+# Only texts from sms_to's number that contain the PIN are obeyed, and
+# anything older than 15 minutes is ignored. Both keys below are required.
+sms_commands = false
+command_pin  =
+# imap_host =
+# imap_port = 993
+
 # Number of consecutive failed probes before declaring an outage
 # and sending the first alert. At 60-second probe interval this
 # means an alert fires after roughly this many minutes of downtime.

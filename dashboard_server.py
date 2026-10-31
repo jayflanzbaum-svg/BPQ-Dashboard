@@ -327,11 +327,19 @@ def _load_notify_cfg():
             "twilio_token":         s.get("twilio_token", fallback="").strip(),
             "twilio_from":          s.get("twilio_from", fallback="").strip(),
             "alert_after_failures": s.getint("alert_after_failures", fallback=3),
+            # Text-message commands (see _run_sms_command). Off unless both set.
+            "sms_commands":         s.getboolean("sms_commands", fallback=False),
+            "command_pin":          s.get("command_pin", fallback="").strip(),
+            "imap_host":            s.get("imap_host", fallback="").strip(),
+            "imap_port":            s.getint("imap_port", fallback=993),
         }
         if _notify_cfg["enabled"]:
             print(f"  Notifications enabled (alert after "
                   f"{_notify_cfg['alert_after_failures']} consecutive failed probes)")
             print(f"  SMS channel: {'Twilio' if _twilio_ready() else 'carrier email gateway'}")
+            if _notify_cfg["sms_commands"] and not _notify_cfg["command_pin"].isalnum():
+                print("  Text commands NOT enabled: command_pin must be set (letters/digits)")
+                _notify_cfg["command_pin"] = ""
     except Exception as e:
         print(f"  Could not load notification config: {e}")
 
@@ -871,19 +879,46 @@ def _probe_vara(m):
     return last_connect > last_missing
 
 
-def _restart_modem(m):
+def _kill_direwolf(m):
+    """Stop the running Direwolf instance for this modem's config (matched by
+    config basename on the command line, like _probe_modem_proc), or every
+    direwolf process when no config is set. Never raises; failures are logged."""
+    config = (m.get("config") or "").strip()
+    needle = os.path.basename(config).lower() if config else ""
+    try:
+        if IS_WINDOWS:
+            ps = ("Get-CimInstance Win32_Process -Filter \"Name='direwolf.exe'\" | "
+                  f"Where-Object {{ $_.CommandLine -and $_.CommandLine.ToLower().Contains('{needle}') }} | "
+                  "ForEach-Object { Stop-Process -Id $_.ProcessId -Force; $_.ProcessId }")
+            out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                                 capture_output=True, text=True, timeout=20,
+                                 creationflags=_NO_WINDOW)
+            pids = " ".join((out.stdout or "").split())
+        else:
+            args = ["pkill", "-f", needle] if needle else ["pkill", "-x", "direwolf"]
+            subprocess.run(args, capture_output=True, timeout=10)
+            pids = "?"
+        _log_modem(m.get("name", "?"), f"stopped running Direwolf (pid {pids or 'none'})")
+        time.sleep(2)   # let the soundcard / PTT COM port be released
+    except Exception as e:
+        _log_modem(m.get("name", "?"), f"could not stop Direwolf: {type(e).__name__}: {e}")
+
+
+def _restart_modem(m, kill_first=False):
     """Relaunch Direwolf for this modem's config — in its own console window
     on Windows, detached (own session, output discarded) on Linux/Mac.
-    Returns (ok, error_msg). NOTE: we do not kill a pre-existing instance —
-    the observed failure is Direwolf *exiting*, so the port is closed because
-    the process is already gone. If a hung instance ever held the soundcard,
-    the relaunch would fail to open it and exit, which the escalation alert
-    surfaces as 'manual intervention needed'."""
+    Returns (ok, error_msg). By default we do not kill a pre-existing instance —
+    the observed failure is Direwolf *exiting*, so the process is already gone.
+    kill_first=True (the always-available "Restart Direwolf" and the DW text
+    command) stops a running-but-wedged instance first, so the relaunch can
+    open the soundcard and PTT port it was holding."""
     if m.get("type") == "vara":
         return (False, "VARA is launched by BPQ32 — use Restart BPQ Stack instead")
     exe, config = m.get("exe"), m.get("config")
     if not exe or not config:
         return (False, "exe/config not set in cfg")
+    if kill_first:
+        _kill_direwolf(m)
     try:
         if IS_WINDOWS:
             subprocess.Popen([exe, "-c", config],
@@ -900,12 +935,158 @@ def _restart_modem(m):
         return (False, f"{type(e).__name__}: {e}")
 
 
-def _modem_alert_text(name, kind, attempt_no, mtype):
+# ─── Why is it down? ──────────────────────────────────────────────────────────
+# A modem going down has three common causes that need different fixes:
+#   - the Windows session the stack runs in was disconnected (RDP window closed
+#     instead of return_to_console.bat): audio vanishes for every app in the
+#     session at once, so Direwolf exits and VARA reports MISSING SOUNDCARD.
+#     This was the 2026-10-30 19:03 outage (RDP session 2 dropped at 19:01).
+#   - the radio's USB soundcard / Digirig PTT port dropped off the bus: no
+#     restart helps until the USB side is fixed.
+#   - Direwolf alone exited with its hardware still present: relaunching
+#     Direwolf is the whole fix.
+# A radio that is merely switched off looks healthy to all of this (Digirig is
+# USB-powered, Direwolf keeps running), so it is not diagnosed here.
+
+def _stack_session():
+    """(session_id, state) of the Windows session this server runs in — the
+    same one the BPQ stack runs in, since both are launched from the desktop.
+    state is qwinsta's word: Active, Conn (console), Disc. (None, None) off
+    Windows or on any error (logged)."""
+    if not IS_WINDOWS:
+        return (None, None)
+    try:
+        import ctypes
+        sid = ctypes.c_ulong()
+        if not ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(sid)):
+            return (None, None)
+        qwinsta = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "qwinsta.exe")
+        out = subprocess.run([qwinsta], capture_output=True, text=True, timeout=10,
+                             creationflags=_NO_WINDOW)
+        for line in (out.stdout or "").splitlines():
+            toks = line.strip(" >").split()
+            for i, t in enumerate(toks[:-1]):
+                if t == str(sid.value):
+                    return (sid.value, toks[i + 1])
+        return (sid.value, None)
+    except Exception as e:
+        _log_modem("session", f"session check failed: {type(e).__name__}: {e}")
+        return (None, None)
+
+
+def _ensure_console_session(source):
+    """If the stack's session is disconnected, reattach it to the physical
+    console (what return_to_console.bat does) so restarted modems can open
+    their soundcards again. Returns a short note for the reply text, or ''.
+    Needed for text-message restarts: they usually arrive exactly when the RDP
+    window has been closed, and a Direwolf relaunched into a disconnected
+    session just exits again."""
+    sess_id, state = _stack_session()
+    if sess_id is None or (state or "").lower() != "disc":
+        return ""
+    tscon = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "tscon.exe")
+    try:
+        out = subprocess.run([tscon, str(sess_id), "/dest:console"],
+                             capture_output=True, text=True, timeout=15,
+                             creationflags=_NO_WINDOW)
+        ok = out.returncode == 0
+        _log_modem("session", f"{source}: reattach session {sess_id} to console "
+                              + ("ok" if ok else f"FAILED rc={out.returncode} "
+                                 f"{(out.stdout or '') + (out.stderr or '')}".strip()))
+        time.sleep(5)   # let the audio devices re-enumerate for the session
+        return "session moved to console" if ok else "console reattach FAILED"
+    except Exception as e:
+        _log_modem("session", f"{source}: tscon error: {type(e).__name__}: {e}")
+        return "console reattach FAILED"
+
+
+def _modem_hw_names(m):
+    """(soundcard names, PTT COM port or '') this modem is configured to use,
+    read from its Direwolf config or VARA's ini next to its exe."""
+    import shlex
+    cards, com = [], ""
+    try:
+        if m.get("type") == "vara":
+            ini = Path(m.get("exe") or "").with_suffix(".ini")
+            if ini.is_file():
+                cp = configparser.ConfigParser(strict=False, interpolation=None)
+                cp.read(ini, encoding="utf-8-sig")
+                if cp.has_section("Soundcard"):
+                    cards = [cp["Soundcard"].get(k, "").strip()
+                             for k in ("Input Device Name", "Output Device Name")]
+                if cp.has_section("PTT"):
+                    com = cp["PTT"].get("PTTPort", "").strip()
+        elif m.get("config") and os.path.isfile(m["config"]):
+            with open(m["config"], encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    toks = shlex.split(line, comments=True, posix=True) if line.strip() else []
+                    if not toks:
+                        continue
+                    if toks[0].upper() == "ADEVICE":
+                        cards = toks[1:3]
+                    elif toks[0].upper() == "PTT" and len(toks) > 1:
+                        com = toks[1]
+    except Exception as e:
+        _log_modem(m.get("name", "?"), f"could not read hardware names: {type(e).__name__}: {e}")
+    # Direwolf also accepts a numeric device index — nothing to look up for those.
+    cards = [c for c in cards if c and not c.isdigit()]
+    return cards, (com.upper() if com.upper().startswith("COM") else "")
+
+
+def _present_hw():
+    """(present audio endpoint names, lowercased; present COM ports) or
+    (None, None) when this can't be determined (non-Windows, error)."""
+    if not IS_WINDOWS:
+        return (None, None)
+    ps = ("$a = @(Get-PnpDevice -PresentOnly -Class AudioEndpoint | ForEach-Object FriendlyName); "
+          "$c = @([System.IO.Ports.SerialPort]::GetPortNames()); "
+          "ConvertTo-Json @{audio=$a; com=$c} -Compress")
+    try:
+        out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                             capture_output=True, text=True, timeout=30,
+                             creationflags=_NO_WINDOW)
+        d = json.loads(out.stdout)
+        return ([str(a).lower() for a in (d.get("audio") or [])],
+                [str(c).upper() for c in (d.get("com") or [])])
+    except Exception as e:
+        _log_modem("hw", f"device check failed: {type(e).__name__}: {e}")
+        return (None, None)
+
+
+def _diagnose_modem(m, present=None):
+    """Short hardware verdict for a down modem: 'soundcard missing',
+    'PTT COM3 missing', 'card OK', or '' when it can't be told."""
+    audio, coms = present if present else _present_hw()
+    if audio is None:
+        return ""
+    cards, com = _modem_hw_names(m)
+    missing = [c for c in cards if not any(c.lower() in a for a in audio)]
+    if missing:
+        _log_modem(m["name"], f"diagnosis: soundcard not present: {', '.join(missing)}")
+        return "soundcard missing"
+    if com and com not in coms:
+        _log_modem(m["name"], f"diagnosis: PTT port {com} not present")
+        return f"PTT {com} missing"
+    return "card OK" if cards else ""
+
+
+def _modem_alert_text(name, kind, attempt_no, mtype, reason=""):
     """(headline, email_paragraph, sms_word) for one modem's state change.
     Shared by the single- and combined-alert paths so wording is identical
-    either way — see _send_modem_alerts_batch."""
+    either way — see _send_modem_alerts_batch. `reason` is _diagnose_modem's
+    verdict, added to down-type alerts."""
     now  = _ts_now_pretty()
     what = "VARA" if mtype == "vara" else "Direwolf"
+    sms_reason = f" ({reason})" if reason else ""
+    if reason.endswith(" missing"):
+        hw_line = (f" Diagnosis: its radio interface ({reason}) is not present in "
+                   f"Windows — check the USB cable / Digirig / hub. A restart will "
+                   f"not help until it is back.")
+    elif reason == "card OK":
+        hw_line = (" Diagnosis: its soundcard and PTT port are present, so this is "
+                   "software, not the radio interface.")
+    else:
+        hw_line = ""
     if kind == "restart":
         headline = f"{name} DOWN — auto-restarting"
         email = (f"{name} ({what}) stopped responding and was auto-restarted "
@@ -928,8 +1109,12 @@ def _modem_alert_text(name, kind, attempt_no, mtype):
                      f"process not running. Use the dashboard's Restart BPQ Stack "
                      f"button to recover the full node.")
         else:
-            email = f"{name} ({what}) stopped responding as of {now}."
+            email = (f"{name} ({what}) stopped responding as of {now} — the "
+                     f"Direwolf process is not running.")
         sms = f"{name} DOWN"
+    if kind != "recovery":
+        email += hw_line
+        sms   += sms_reason
     return headline, email, sms
 
 
@@ -938,18 +1123,33 @@ def _send_modem_alerts_batch(events):
     into a single message instead of one per modem. Several modems often flip
     together (shared soundcard, RDP disconnect, full-stack restart) and Jason
     asked not to get paged once per modem for what is really one incident.
-    `events` is a list of (name, kind, attempt_no, mtype) tuples."""
+    `events` is a list of (name, kind, attempt_no, mtype, reason) tuples."""
     if not _notify_cfg.get("enabled") or not events:
         return
     headlines, email_lines, sms_words = [], [], []
-    for name, kind, attempt_no, mtype in events:
-        headline, email, sms = _modem_alert_text(name, kind, attempt_no, mtype)
+    for name, kind, attempt_no, mtype, reason in events:
+        headline, email, sms = _modem_alert_text(name, kind, attempt_no, mtype, reason)
         headlines.append(headline)
         email_lines.append(f"- {email}")
         sms_words.append(sms)
     subj = headlines[0] if len(events) == 1 else f"{len(events)} modems: " + "; ".join(headlines)
     email_body = "\n".join(email_lines)
     sms_body   = _call_prefix() + "; ".join(sms_words)
+    any_down = any(kind != "recovery" for _, kind, _, _, _ in events)
+    if any_down:
+        # One session-level cause for the whole batch — it hits every modem at once.
+        _, sess_state = _stack_session()
+        if (sess_state or "").lower() == "disc":
+            email_body += ("\n\nLikely cause: the node's Windows session is DISCONNECTED "
+                           "(Remote Desktop closed without return_to_console.bat), so no "
+                           "app in it can reach its soundcard. A restart only sticks once "
+                           "the session is reattached — the STACK and DW text commands "
+                           "do that first.")
+            sms_body += ". RDP session disconnected"
+        if _sms_cmd_enabled():
+            email_body += ("\n\nReply to the text with DW <PIN> to restart Direwolf only, "
+                           "STACK <PIN> for the full BPQ stack, or STATUS <PIN>.")
+            sms_body += ". Reply DW/STACK/STATUS + PIN"
     _send_alert(subj, email_body, sms_body, "modem alert batch")
 
 
@@ -1039,17 +1239,356 @@ def _apply_modem_result(m):
 
 def _probe_all_modems():
     """Probe every modem, then send at most ONE combined alert for whatever
-    fired this pass — see _send_modem_alerts_batch."""
+    fired this pass — see _send_modem_alerts_batch. Down-type events get a
+    hardware diagnosis first (one device listing shared by the batch)."""
     events = []
     for m in _modems:
         try:
             ev = _apply_modem_result(m)
             if ev:
-                events.append(ev)
+                events.append((ev, m))
         except Exception as e:
             print(f"  Modem probe error ({m.get('name')}): {e}")
     if events:
-        _send_modem_alerts_batch(events)
+        present = None
+        if any(ev[1] != "recovery" for ev, _ in events):
+            present = _present_hw()
+        out = []
+        for ev, m in events:
+            reason = _diagnose_modem(m, present) if ev[1] != "recovery" else ""
+            out.append(ev + (reason,))
+        _send_modem_alerts_batch(out)
+
+
+def _relaunch_direwolf(req_name="", force=False, source="dashboard"):
+    """Relaunch Direwolf modems: the named one, else every one marked down, or
+    with force=True every Direwolf modem (stopping a running instance first).
+    Clears escalation flags so the auto-monitor resumes cleanly, then re-probes
+    + rebuilds once Direwolf has had time to open its soundcard. Returns a list
+    of {name, ok, error} — empty when nothing matched."""
+    targets = []
+    with _node_state_lock:
+        states = _node_state.get("modems", {}) or {}
+        for m in _modems:
+            nm = m["name"]
+            if m.get("type", "direwolf") == "vara":
+                continue   # VARA can't be relaunched standalone — needs the stack
+            if req_name:
+                if nm == req_name:
+                    targets.append(m)
+            elif force or states.get(nm, {}).get("running") is False:
+                targets.append(m)
+    results = []
+    for m in targets:
+        nm = m["name"]
+        ok, err = _restart_modem(m, kill_first=force)
+        _log_modem(nm, f"manual relaunch ({source}) " + ("launched" if ok else f"FAILED: {err}"))
+        if ok:
+            with _node_state_lock:
+                st = _node_state.setdefault("modems", {}).setdefault(nm, _modem_state_default())
+                st["restart_failed"]   = False
+                st["restart_attempts"] = 0
+                st["last_restart"]     = _ts_now_iso()
+                _persist_node_state()
+        results.append({"name": nm, "ok": ok, "error": err})
+    if results:
+        # Give Direwolf a few seconds to bind the soundcard, then re-probe
+        # so the rebuilt dashboard reflects the new state.
+        def _delayed_modem_refresh():
+            time.sleep(6)
+            force_probe()
+            _trigger_rebuild()
+        threading.Thread(target=_delayed_modem_refresh, daemon=True).start()
+        print(f"  Manual modem relaunch ({source}): {', '.join(r['name'] for r in results)}")
+    return results
+
+
+def _launch_stack(mode, source="dashboard"):
+    """Run restart_node.ps1/.sh DETACHED in restart/stop/start mode. Returns
+    (ok, message). Closing means: gracefully close BPQMail/BPQChat/BPQ32,
+    force-kill VARA, Direwolf, rigctld and the helper-tab processes (matched by
+    command line — it can never touch this server's python). Alerts are
+    suppressed while the stack settles; after a "stop" they stay suppressed
+    until the stack is started again, since being down is then the intended
+    state. A delayed re-probe + rebuild refreshes the dashboard once the new
+    state should have settled."""
+    if not RESTART_SCRIPT.exists():
+        return (False, f"{RESTART_SCRIPT.name} not found")
+    with _node_state_lock:
+        _node_state["maintenance_until"] = (
+            datetime.now() + timedelta(seconds=RESTART_MAINTENANCE_S)
+        ).strftime("%Y-%m-%dT%H:%M:%S")
+        # A shutdown is open-ended: mark it so alerts stay quiet and
+        # the dashboard shows "shut down by operator" rather than a
+        # red "node unreachable". start/restart clears the mark.
+        _node_state["stack_stopped_at"] = (_ts_now_iso() if mode == "stop"
+                                           else None)
+        for st in (_node_state.get("modems") or {}).values():
+            st["restart_failed"]   = False
+            st["restart_attempts"] = 0
+        _persist_node_state()
+    # stdout/stderr go to a launcher log so failures are visible.
+    _launcher_log = open(SCRIPT_DIR / "bpq_restart_launcher.log", "a")
+    if IS_WINDOWS:
+        # CREATE_NO_WINDOW (not DETACHED_PROCESS): PowerShell is a
+        # console app and dies instantly with no console at all; a
+        # hidden console keeps it alive and independent of this server.
+        subprocess.Popen(
+            ["powershell", "-NoProfile", "-NonInteractive",
+             "-ExecutionPolicy", "Bypass", "-File", str(RESTART_SCRIPT),
+             "-Mode", mode],
+            stdin=subprocess.DEVNULL, stdout=_launcher_log,
+            stderr=subprocess.STDOUT,
+            creationflags=(subprocess.CREATE_NO_WINDOW
+                           | subprocess.CREATE_NEW_PROCESS_GROUP),
+            close_fds=True)
+    else:
+        # start_new_session detaches it into its own process group,
+        # same intent as CREATE_NEW_PROCESS_GROUP above — it survives
+        # regardless of what happens to this server.
+        subprocess.Popen(
+            ["bash", str(RESTART_SCRIPT), mode],
+            stdin=subprocess.DEVNULL, stdout=_launcher_log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True, close_fds=True)
+    _what = {"restart": "full-stack restart", "stop": "stack shutdown",
+             "start": "stack start"}[mode]
+    _log_reachability(f"manual {_what} triggered from {source}")
+    _log_modem("stack", f"manual {_what} triggered from {source}")
+    print(f"  Manual {_what} triggered from {source}")
+
+    # How long before the new state should have settled: a shutdown
+    # is quick, a start skips the shutdown half, a restart does both.
+    _delays = {"restart": (150, 90), "start": (110, 90), "stop": (35, 30)}[mode]
+
+    def _post_restart_refresh():
+        # Re-probe once the script should be done, then again in
+        # case something was slow.
+        for delay in _delays:
+            time.sleep(delay)
+            force_probe()
+            _trigger_rebuild()
+    threading.Thread(target=_post_restart_refresh, daemon=True).start()
+    return (True, f"{_what} launched")
+
+
+# ─── Text-message commands ────────────────────────────────────────────────────
+# Reply to an alert text to act on the node without opening the dashboard:
+#   DW <PIN>      restart Direwolf only (stops a wedged instance first)
+#   STACK <PIN>   full BPQ stack restart
+#   STATUS <PIN>  node + modem + session state
+#   HELP          (PIN still required) the list above
+# Both restart commands first reattach a disconnected Windows session to the
+# console (_ensure_console_session) — otherwise the relaunched modems still
+# have no soundcard. The node has no public address, so nothing is pushed to
+# it; instead it polls for the reply:
+#   - carrier email gateway (sms_to like 4135551234@vtext.com): the reply
+#     arrives as an email from that address in the from_addr mailbox → IMAP.
+#   - Twilio: the reply is an inbound message on twilio_from → Twilio's
+#     Messages list API. No webhook or port-forward needed.
+# The sender must be the configured sms_to number AND the text must contain
+# command_pin: the From of an email is trivially forged, the PIN is the real
+# guard. Commands older than SMS_CMD_MAX_AGE_S are ignored so a reply read
+# hours late (server down, phone offline) can't restart the stack by surprise.
+SMS_CMD_POLL_S    = 30
+SMS_CMD_MAX_AGE_S = 15 * 60
+_sms_cmd_seen     = set()    # Twilio SIDs / email Message-IDs already handled
+_sms_poll_errors  = {}       # source label -> last error text (log only on change)
+
+
+def _sms_cmd_enabled():
+    return bool(_notify_cfg.get("enabled") and _notify_cfg.get("sms_commands")
+                and _notify_cfg.get("command_pin") and _notify_cfg.get("sms_to"))
+
+
+def _sms_number():
+    """Last 10 digits of sms_to — matches both '+14135551234' and
+    '4135551234@vtext.com' (and the @vzwpix.com form a reply can come from)."""
+    import re
+    return re.sub(r"\D", "", (_notify_cfg.get("sms_to") or "").split("@")[0])[-10:]
+
+
+def _sms_reply(body):
+    """Text the operator back on the configured SMS channel. Logged either way."""
+    body = _call_prefix() + body
+    ok, err = _deliver("sms", _notify_cfg.get("sms_to"), f"{_gw_label()} command", body)
+    _log_notification(f"command reply {'sent' if ok else 'FAILED: ' + err} - {body}")
+
+
+def _status_text():
+    with _node_state_lock:
+        reach  = _node_state.get("reachable")
+        modems = dict(_node_state.get("modems") or {})
+        paused = _alerts_paused()
+    parts = ["node " + ("UP" if reach else "DOWN" if reach is False else "?")]
+    for m in _modems:
+        r = (modems.get(m["name"]) or {}).get("running")
+        parts.append(f"{m['name']} " + ("up" if r else "DOWN" if r is False else "?"))
+    _, sess = _stack_session()
+    if sess:
+        parts.append(f"session {sess}")
+    if paused:
+        parts.append("alerts paused")
+    return "; ".join(parts)
+
+
+def _delayed_status_reply(delay, label):
+    def _run():
+        time.sleep(delay)
+        force_probe()
+        _sms_reply(f"after {label}: {_status_text()}")
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def _run_sms_command(text, source):
+    """Parse and execute one inbound command text. Never raises."""
+    import re
+    toks = re.findall(r"[A-Z0-9]+", (text or "").upper())
+    pin  = str(_notify_cfg.get("command_pin") or "")
+    cmd  = next((t for t in toks if t in ("DW", "DIREWOLF", "STACK", "STATUS", "HELP")), None)
+    _log_notification(f"command received via {source}: {cmd or '(none)'}"
+                      f" pin {'ok' if pin in toks else 'missing/wrong'}")
+    if pin not in toks:
+        _sms_reply("command ignored - PIN missing or wrong")
+        return
+    try:
+        if cmd in ("DW", "DIREWOLF"):
+            note = _ensure_console_session("text DW")
+            res  = _relaunch_direwolf(force=True, source="text")
+            if not res:
+                _sms_reply("no Direwolf modem configured")
+                return
+            done = ", ".join(f"{r['name']} {'relaunched' if r['ok'] else 'FAILED ' + r['error']}"
+                             for r in res)
+            _sms_reply(f"{done}{'; ' + note if note else ''}. Status in 30s")
+            _delayed_status_reply(30, "DW")
+        elif cmd == "STACK":
+            with _node_state_lock:
+                busy = _in_maintenance()   # a restart launched < 5 min ago is settling
+            if busy:
+                _sms_reply("a stack restart is already in progress - ignored")
+                return
+            note = _ensure_console_session("text STACK")
+            ok, msg = _launch_stack("restart", source="text message")
+            _sms_reply(f"{msg if ok else 'stack restart FAILED: ' + msg}"
+                       f"{'; ' + note if note else ''}. Status in ~3 min")
+            if ok:
+                _delayed_status_reply(180, "STACK")
+        elif cmd == "STATUS":
+            _sms_reply(_status_text())
+        else:
+            _sms_reply("commands (add PIN): DW = restart Direwolf, STACK = restart "
+                       "BPQ stack, STATUS")
+    except Exception as e:
+        _log_notification(f"command {cmd} error: {type(e).__name__}: {e}")
+        _sms_reply(f"{cmd} error: {type(e).__name__}")
+
+
+def _poll_imap_commands():
+    """Unread mail from the operator's phone number in the from_addr mailbox
+    (replies to carrier-gateway alert texts). Returns [(id, age_s, text)]."""
+    import imaplib, email, re
+    from email.utils import parsedate_to_datetime
+    num = _sms_number()
+    if not num:
+        return []
+    host = (_notify_cfg.get("imap_host") or
+            re.sub(r"^smtp\.", "imap.", _notify_cfg.get("smtp_host") or ""))
+    found = []
+    M = imaplib.IMAP4_SSL(host, _notify_cfg.get("imap_port") or 993, timeout=20)
+    try:
+        M.login(_notify_cfg["smtp_user"], _notify_cfg["smtp_pass"])
+        M.select("INBOX")
+        _, data = M.search(None, "UNSEEN", "FROM", num)
+        for i in (data[0] or b"").split():
+            _, d = M.fetch(i, "(RFC822)")      # fetching marks it \Seen
+            msg = email.message_from_bytes(d[0][1])
+            sender = (msg.get("From") or "")
+            if num not in re.sub(r"\D", "", sender.split("@")[0]):
+                continue
+            try:
+                when = parsedate_to_datetime(msg.get("Date"))
+                age  = (datetime.now(when.tzinfo) - when).total_seconds()
+            except Exception:
+                age = 0
+            text = ""
+            for part in msg.walk():
+                if part.get_content_type() == "text/plain":
+                    payload = part.get_payload(decode=True) or b""
+                    text = payload.decode(part.get_content_charset() or "utf-8", "replace")
+                    if text.strip():
+                        break
+            # Only the reply itself, not any quoted original below it.
+            first = next((l for l in text.splitlines() if l.strip()), "")
+            found.append((msg.get("Message-ID") or f"imap-{i.decode()}", age, first))
+    finally:
+        try:
+            M.logout()
+        except Exception:
+            pass
+    return found
+
+
+def _poll_twilio_commands():
+    """Inbound texts from the operator's number to twilio_from, via the
+    Messages list API. Returns [(sid, age_s, text)]."""
+    from email.utils import parsedate_to_datetime
+    q = urlencode({"To": _notify_cfg["twilio_from"],
+                   "From": "+1" + _sms_number() if len(_sms_number()) == 10
+                           else _notify_cfg["sms_to"],
+                   "PageSize": 20})
+    url = (f"https://api.twilio.com/2010-04-01/Accounts/"
+           f"{_notify_cfg['twilio_sid']}/Messages.json?{q}")
+    auth = base64.b64encode(
+        f"{_notify_cfg['twilio_sid']}:{_notify_cfg['twilio_token']}".encode()).decode()
+    req = Request(url)
+    req.add_header("Authorization", f"Basic {auth}")
+    with urlopen(req, timeout=15) as r:
+        payload = json.loads(r.read().decode("utf-8", "replace"))
+    found = []
+    for msg in payload.get("messages") or []:
+        if msg.get("direction") != "inbound":
+            continue
+        try:
+            when = parsedate_to_datetime(msg.get("date_sent") or msg.get("date_created"))
+            age  = (datetime.now(when.tzinfo) - when).total_seconds()
+        except Exception:
+            age = SMS_CMD_MAX_AGE_S + 1   # undatable: never act on it
+        found.append((msg.get("sid"), age, msg.get("body") or ""))
+    return found
+
+
+def _sms_command_thread():
+    """Daemon: poll for command replies every SMS_CMD_POLL_S seconds."""
+    first = True
+    while True:
+        sources = [("email reply", _poll_imap_commands)]
+        if _twilio_ready():
+            sources.append(("Twilio", _poll_twilio_commands))
+        for label, poll in sources:
+            try:
+                for mid, age, text in poll():
+                    if mid in _sms_cmd_seen:
+                        continue
+                    _sms_cmd_seen.add(mid)
+                    # Twilio keeps history, so everything already there at startup
+                    # is old news; IMAP only returns unread mail.
+                    if first and label == "Twilio":
+                        continue
+                    if age > SMS_CMD_MAX_AGE_S:
+                        _log_notification(f"command via {label} ignored - "
+                                          f"{int(age // 60)} min old: {text[:40]!r}")
+                        continue
+                    _run_sms_command(text, label)
+                if _sms_poll_errors.pop(label, None):
+                    _log_notification(f"command poll ({label}) working again")
+            except Exception as e:
+                err = f"{type(e).__name__}: {e}"
+                if _sms_poll_errors.get(label) != err:   # don't log the same failure every 30s
+                    _sms_poll_errors[label] = err
+                    _log_notification(f"command poll ({label}) error: {err}")
+        first = False
+        time.sleep(SMS_CMD_POLL_S)
 
 
 def _log_newest_mtime(log_dir):
@@ -1490,45 +2029,16 @@ class Handler(BaseHTTPRequestHandler):
             # currently confirmed down. Wired to the alert banner's "Relaunch
             # Direwolf" button. Clears escalation flags so the auto-monitor
             # resumes cleanly, then re-probes + rebuilds after Direwolf starts.
+            # {"force": true} (the Stack menu's "Restart Direwolf") restarts every
+            # Direwolf modem whether or not it is marked down, stopping a running
+            # instance first — for a Direwolf that is alive but wedged.
             body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
             try:
-                data     = json.loads(body) if body else {}
-                req_name = (data.get("name") or "").strip()
-                targets  = []
-                with _node_state_lock:
-                    states = _node_state.get("modems", {}) or {}
-                    for m in _modems:
-                        nm = m["name"]
-                        if m.get("type", "direwolf") == "vara":
-                            continue   # VARA can't be relaunched standalone — needs the stack
-                        if req_name:
-                            if nm == req_name:
-                                targets.append(m)
-                        elif states.get(nm, {}).get("running") is False:
-                            targets.append(m)
-                if not targets:
+                data    = json.loads(body) if body else {}
+                results = _relaunch_direwolf((data.get("name") or "").strip(),
+                                             force=bool(data.get("force")), source="dashboard")
+                if not results:
                     self._send(404, json.dumps({"error": "no matching down modem"}).encode()); return
-                results = []
-                for m in targets:
-                    nm = m["name"]
-                    ok, err = _restart_modem(m)
-                    _log_modem(nm, "manual relaunch " + ("launched" if ok else f"FAILED: {err}"))
-                    if ok:
-                        with _node_state_lock:
-                            st = _node_state.setdefault("modems", {}).setdefault(nm, _modem_state_default())
-                            st["restart_failed"]   = False
-                            st["restart_attempts"] = 0
-                            st["last_restart"]     = _ts_now_iso()
-                            _persist_node_state()
-                    results.append({"name": nm, "ok": ok, "error": err})
-                # Give Direwolf a few seconds to bind the soundcard, then re-probe
-                # so the rebuilt dashboard reflects the new state.
-                def _delayed_modem_refresh():
-                    time.sleep(6)
-                    force_probe()
-                    _trigger_rebuild()
-                threading.Thread(target=_delayed_modem_refresh, daemon=True).start()
-                print(f"  Manual modem relaunch: {', '.join(r['name'] for r in results)}")
                 self._send(200, json.dumps({"ok": all(r["ok"] for r in results),
                                             "results": results}).encode())
             except Exception as e:
@@ -1556,67 +2066,11 @@ class Handler(BaseHTTPRequestHandler):
                 if mode not in ("restart", "stop", "start"):
                     self._send(400, json.dumps({"error": f"bad mode {mode!r}"}).encode())
                     return
-                if not RESTART_SCRIPT.exists():
-                    self._send(500, json.dumps(
-                        {"error": f"{RESTART_SCRIPT.name} not found"}).encode())
+                ok, msg = _launch_stack(mode, source="dashboard")
+                if not ok:
+                    self._send(500, json.dumps({"error": msg}).encode())
                     return
-                with _node_state_lock:
-                    _node_state["maintenance_until"] = (
-                        datetime.now() + timedelta(seconds=RESTART_MAINTENANCE_S)
-                    ).strftime("%Y-%m-%dT%H:%M:%S")
-                    # A shutdown is open-ended: mark it so alerts stay quiet and
-                    # the dashboard shows "shut down by operator" rather than a
-                    # red "node unreachable". start/restart clears the mark.
-                    _node_state["stack_stopped_at"] = (_ts_now_iso() if mode == "stop"
-                                                       else None)
-                    for st in (_node_state.get("modems") or {}).values():
-                        st["restart_failed"]   = False
-                        st["restart_attempts"] = 0
-                    _persist_node_state()
-                # stdout/stderr go to a launcher log so failures are visible.
-                _launcher_log = open(SCRIPT_DIR / "bpq_restart_launcher.log", "a")
-                if IS_WINDOWS:
-                    # CREATE_NO_WINDOW (not DETACHED_PROCESS): PowerShell is a
-                    # console app and dies instantly with no console at all; a
-                    # hidden console keeps it alive and independent of this server.
-                    subprocess.Popen(
-                        ["powershell", "-NoProfile", "-NonInteractive",
-                         "-ExecutionPolicy", "Bypass", "-File", str(RESTART_SCRIPT),
-                         "-Mode", mode],
-                        stdin=subprocess.DEVNULL, stdout=_launcher_log,
-                        stderr=subprocess.STDOUT,
-                        creationflags=(subprocess.CREATE_NO_WINDOW
-                                       | subprocess.CREATE_NEW_PROCESS_GROUP),
-                        close_fds=True)
-                else:
-                    # start_new_session detaches it into its own process group,
-                    # same intent as CREATE_NEW_PROCESS_GROUP above — it survives
-                    # regardless of what happens to this server.
-                    subprocess.Popen(
-                        ["bash", str(RESTART_SCRIPT), mode],
-                        stdin=subprocess.DEVNULL, stdout=_launcher_log,
-                        stderr=subprocess.STDOUT,
-                        start_new_session=True, close_fds=True)
-                _what = {"restart": "full-stack restart", "stop": "stack shutdown",
-                         "start": "stack start"}[mode]
-                _log_reachability(f"manual {_what} triggered from dashboard")
-                _log_modem("stack", f"manual {_what} triggered from dashboard")
-                print(f"  Manual {_what} triggered from dashboard")
-
-                # How long before the new state should have settled: a shutdown
-                # is quick, a start skips the shutdown half, a restart does both.
-                _delays = {"restart": (150, 90), "start": (110, 90), "stop": (35, 30)}[mode]
-
-                def _post_restart_refresh():
-                    # Re-probe once the script should be done, then again in
-                    # case something was slow.
-                    for delay in _delays:
-                        time.sleep(delay)
-                        force_probe()
-                        _trigger_rebuild()
-                threading.Thread(target=_post_restart_refresh, daemon=True).start()
-                self._send(200, json.dumps({"ok": True, "mode": mode,
-                                            "msg": f"{_what} launched"}).encode())
+                self._send(200, json.dumps({"ok": True, "mode": mode, "msg": msg}).encode())
             except Exception as e:
                 self._send(500, json.dumps({"error": str(e)}).encode())
         elif path == "/api/pause-alerts":
@@ -1824,6 +2278,10 @@ if __name__ == "__main__":
         # Liveness probe: fires immediately, then every PROBE_INTERVAL seconds.
         threading.Thread(target=_probe_thread, daemon=True).start()
         print(f"  Liveness probe active — {PROBE_URL} every {PROBE_INTERVAL}s")
+
+        if _sms_cmd_enabled():
+            threading.Thread(target=_sms_command_thread, daemon=True).start()
+            print(f"  Text commands active — polling every {SMS_CMD_POLL_S}s")
 
         server = HTTPServer(("127.0.0.1", PORT), Handler)
         hc = _station_cfg.get("home_call") or "BPQ32"
