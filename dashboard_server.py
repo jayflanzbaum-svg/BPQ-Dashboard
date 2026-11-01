@@ -876,7 +876,18 @@ def _probe_vara(m):
             last_connect = i
     if last_missing == -1:
         return True                 # never logged a soundcard problem this session
-    return last_connect > last_missing
+    if last_connect > last_missing:
+        return True
+    # BPQ32 logs MISSING SOUNDCARD but never a "soundcard back" line, so on a
+    # rarely-used port (VARA FM) the last word stayed MISSING for hours after
+    # VARA had quietly reopened its card. VARA does reopen it by itself once
+    # audio returns: 2026-10-31 VARA HF logged MISSING at 21:01 and ran a real
+    # forward with N4SD at 21:18 with no restart. So once the session is
+    # connected again and the card is present in Windows, call it up.
+    _, sess = _stack_session()
+    if (sess or "").lower() != "disc" and _diagnose_modem(m, _present_hw_cached()) == "card OK":
+        return True
+    return False
 
 
 def _kill_direwolf(m):
@@ -1053,6 +1064,16 @@ def _present_hw():
         return (None, None)
 
 
+_present_hw_cache = [0.0, None]   # [taken_at, result] — shared by the VARA probes
+
+def _present_hw_cached(max_age=50):
+    """_present_hw, reused for up to max_age seconds so several VARA probes
+    in one cycle cost one PowerShell call."""
+    if _present_hw_cache[1] is None or time.time() - _present_hw_cache[0] > max_age:
+        _present_hw_cache[:] = [time.time(), _present_hw()]
+    return _present_hw_cache[1]
+
+
 def _diagnose_modem(m, present=None):
     """Short hardware verdict for a down modem: 'soundcard missing',
     'PTT COM3 missing', 'card OK', or '' when it can't be told."""
@@ -1146,8 +1167,11 @@ def _send_modem_alerts_batch(events):
                            "the session is reattached — the STACK and DW text commands "
                            "do that first.")
             sms_body += ". RDP session disconnected"
-        if _sms_cmd_enabled():
-            email_body += ("\n\nReply to the text with DW <PIN> to restart Direwolf only, "
+        # Only advertise replies where they can come back: Verizon's gateway
+        # delivers our texts but did not pass Jason's reply back as email
+        # (tested 2026-10-31 20:30), so the IMAP path can't be relied on.
+        if _sms_cmd_enabled() and _twilio_ready():
+            email_body +=("\n\nReply to the text with DW <PIN> to restart Direwolf only, "
                            "STACK <PIN> for the full BPQ stack, or STATUS <PIN>.")
             sms_body += ". Reply DW/STACK/STATUS + PIN"
     _send_alert(subj, email_body, sms_body, "modem alert batch")
