@@ -250,3 +250,23 @@ displayfusion_profile =
 # exe          = C:\Program Files (x86)\VARA\VARA.exe
 # autorestart  = false           ; VARA is usually owned by BPQ32 itself —
 #                                 ; leave false and use the full-stack restart instead
+
+
+# ---------------------------------------------------------------------------
+# BPQ32 program monitoring — one [app:NAME] section per separate BPQ32 program
+# (BPQMail, BPQChat) to watch. These matter because BPQ32's own web server
+# keeps answering when BPQMail crashes, so the node looks up while the BBS is
+# dead. Alive = the exe is running; with autorestart the exe is launched again
+# (it attaches to the running BPQ32 by itself), up to 3 tries per outage, with
+# the same down/up email + text as the modems. Nothing is relaunched while the
+# stack is deliberately shut down or a stack restart is settling.
+# ---------------------------------------------------------------------------
+# [app:BPQMail]
+# enabled      = true
+# exe          = C:\Program Files (x86)\BPQ32\BPQMail.exe
+# autorestart  = true
+#
+# [app:BPQChat]
+# enabled      = true
+# exe          = C:\Program Files (x86)\BPQ32\BPQChat.exe
+# autorestart  = true

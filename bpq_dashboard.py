@@ -1537,7 +1537,7 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
     # Restart Direwolf alone — offered whenever a Direwolf modem is monitored,
     # not only when one is marked down, since a wedged Direwolf can still have a
     # live process. /api/restart-modem with force stops it first.
-    _has_direwolf = any((_st or {}).get("type", "direwolf") != "vara"
+    _has_direwolf = any((_st or {}).get("type", "direwolf") == "direwolf"
                         for _st in (node_state.get("modems") or {}).values())
     _dw_menu_item = (
         '<div class="split-menu-item" role="menuitem" tabindex="0" '
@@ -1679,14 +1679,18 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
                 _detail = ("soundcard missing or TNC not running — "
                            "needs a full BPQ stack restart")
             elif _mst.get("restart_failed"):
-                _detail = "auto-restart failed — check the soundcard / USB connection and relaunch Direwolf"
+                _detail = ("auto-restart failed — it keeps exiting; try Restart BPQ Stack"
+                           if _mtype == "process" else
+                           "auto-restart failed — check the soundcard / USB connection and relaunch Direwolf")
             elif _mst.get("restart_attempts"):
                 _detail = f"auto-restarting (attempt {_mst.get('restart_attempts')} of 3)"
             else:
-                _detail = "not responding"
-            if _mtype != "vara":
+                _detail = "not running" if _mtype == "process" else "not responding"
+            if _mtype == "direwolf":
                 _any_direwolf_down = True
-            _items += f"<div>{_mname} modem down{_since_txt} — {_detail}.</div>"
+            # [app:*] entries are BPQ32 programs (BPQMail, BPQChat), not modems.
+            _what_down = "down" if _mtype == "process" else "modem down"
+            _items += f"<div>{_mname} {_what_down}{_since_txt} — {_detail}.</div>"
         _mbtn_style = ('background:#fff;border:0.5px solid #A32D2D;color:#A32D2D;'
                        'border-radius:6px;padding:5px 12px;font-size:11px;font-weight:500;'
                        'font-family:inherit;cursor:pointer;white-space:nowrap')
@@ -4682,16 +4686,19 @@ def main():
     modem_outages = parse_modem_log(script_dir / "bpq_modem.log")
     for o in modem_outages:
         nm      = o["name"]
-        what    = "VARA" if "vara" in nm.lower() else "Direwolf"
+        _otype  = ((node_state.get("modems") or {}).get(nm) or {}).get("type")
+        what    = ("BPQ32 program" if _otype == "process"
+                   else "VARA" if "vara" in nm.lower() else "Direwolf")
+        _noun   = "" if _otype == "process" else " modem"
         start_d = o["start"].strftime("%Y-%m-%d")
         start_t = o["start"].strftime("%I:%M %p").lstrip("0")
         if o["ongoing"]:
             if o["gave_up"]:
-                title = f"{nm} modem down — auto-restart failed"
+                title = f"{nm}{_noun} down — auto-restart failed"
                 body  = (f"{what} stopped at {start_t} on {start_d}; {o['restart_attempts']} "
-                         f"auto-restart attempt(s) failed. Check the soundcard / USB connection.")
+                         f"auto-restart attempt(s) failed." + ("" if _otype == "process" else " Check the soundcard / USB connection."))
             else:
-                title = f"{nm} modem down"
+                title = f"{nm}{_noun} down"
                 body  = f"{what} stopped responding at {start_t} on {start_d}."
         else:
             dur   = _humanize_outage(o["duration_s"])
@@ -4700,15 +4707,15 @@ def main():
             span  = (f"{start_t} to {end_t} on {start_d}" if end_d == start_d
                      else f"{start_t} on {start_d} to {end_t} on {end_d}")
             if o["gave_up"]:
-                title = f"{nm} modem outage — down {dur}"
+                title = f"{nm}{_noun} outage — down {dur}"
                 body  = (f"{what} down {span}. {o['restart_attempts']} auto-restart "
                          f"attempt(s) failed; recovered after manual intervention.")
             elif o["restart_attempts"]:
-                title = f"{nm} modem restarted — down {dur}"
+                title = f"{nm}{_noun} restarted — down {dur}"
                 body  = (f"{what} stopped and was auto-restarted "
                          f"({o['restart_attempts']} attempt(s)); down {span}.")
             else:
-                title = f"{nm} modem outage — down {dur}"
+                title = f"{nm}{_noun} outage — down {dur}"
                 body  = f"{what} down {span}."
         start_ts = o["start"].strftime("%Y-%m-%d %H:%M:%S")
         s.alerts.append({"type": "warn", "date": start_d, "ts": start_ts, "title": title, "body": body})

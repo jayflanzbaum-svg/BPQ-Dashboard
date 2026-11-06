@@ -743,14 +743,19 @@ def _load_modem_cfg():
         cfg = configparser.ConfigParser()
         cfg.read(CFG_FILE)
         for sec in cfg.sections():
-            if not sec.lower().startswith("modem:"):
+            # [app:NAME] = a BPQ32 program (BPQMail, BPQChat) watched the same
+            # way: alive = its exe is running, restart = launch the exe again.
+            # BPQ32's web server stays up when BPQMail crashes, so without this
+            # a dead BBS goes unnoticed (2026-11-05: crashed 16:00, nobody knew).
+            is_app = sec.lower().startswith("app:")
+            if not (is_app or sec.lower().startswith("modem:")):
                 continue
             s = cfg[sec]
             if not s.getboolean("enabled", fallback=False):
                 continue
             _modems.append({
                 "name":        sec.split(":", 1)[1].strip() or sec,
-                "type":        s.get("type", fallback="direwolf").strip().lower(),
+                "type":        "process" if is_app else s.get("type", fallback="direwolf").strip().lower(),
                 "host":        s.get("host", fallback="127.0.0.1"),
                 "port":        s.getint("port", fallback=8001),
                 "bpq_port":    s.getint("bpq_port", fallback=0) or None,
@@ -798,6 +803,8 @@ def _probe_modem_proc(m):
     handles genuine transient failures."""
     timeout = MODEM_PROBE_TIMEOUT + 8
     config  = (m.get("config") or "").strip()
+    if m.get("type") == "process":
+        return _probe_app_proc(m, timeout)
     try:
         if IS_WINDOWS:
             if config:
@@ -825,6 +832,28 @@ def _probe_modem_proc(m):
             return out.returncode == 0
     except Exception as e:
         _log_modem(m.get("name", "?"), f"probe error (treating as up): {e}")
+        return True
+
+
+def _probe_app_proc(m, timeout):
+    """True if an [app:*] program's exe (by image name) is running. Like the
+    Direwolf probe, an error counts as up so a flaky check can't trigger a
+    relaunch of a second copy."""
+    image = os.path.basename(m.get("exe") or "")
+    if not image:
+        _log_modem(m.get("name", "?"), "app probe skipped: exe not set in cfg (treating as up)")
+        return True
+    try:
+        if IS_WINDOWS:
+            out = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {image}", "/NH"],
+                                 capture_output=True, text=True, timeout=timeout,
+                                 creationflags=_NO_WINDOW)
+            return image.lower() in (out.stdout or "").lower()
+        stem = os.path.splitext(image)[0]
+        return subprocess.run(["pgrep", "-x", stem], capture_output=True,
+                              timeout=timeout).returncode == 0
+    except Exception as e:
+        _log_modem(m.get("name", "?"), f"app probe error (treating as up): {e}")
         return True
 
 
@@ -925,6 +954,21 @@ def _restart_modem(m, kill_first=False):
     open the soundcard and PTT port it was holding."""
     if m.get("type") == "vara":
         return (False, "VARA is launched by BPQ32 — use Restart BPQ Stack instead")
+    if m.get("type") == "process":
+        # Same as start-bpq-wt.bat's `start "" BPQMail.exe`: it attaches to the
+        # already-running BPQ32 by itself.
+        exe = m.get("exe")
+        if not exe:
+            return (False, "exe not set in cfg")
+        try:
+            subprocess.Popen([exe], cwd=(os.path.dirname(exe) or None),
+                             **({} if IS_WINDOWS else {"start_new_session": True,
+                                                       "stdout": subprocess.DEVNULL,
+                                                       "stderr": subprocess.DEVNULL,
+                                                       "stdin": subprocess.DEVNULL}))
+            return (True, "")
+        except Exception as e:
+            return (False, f"{type(e).__name__}: {e}")
     exe, config = m.get("exe"), m.get("config")
     if not exe or not config:
         return (False, "exe/config not set in cfg")
@@ -1097,7 +1141,7 @@ def _modem_alert_text(name, kind, attempt_no, mtype, reason=""):
     either way — see _send_modem_alerts_batch. `reason` is _diagnose_modem's
     verdict, added to down-type alerts."""
     now  = _ts_now_pretty()
-    what = "VARA" if mtype == "vara" else "Direwolf"
+    what = {"vara": "VARA", "process": "BPQ32 program"}.get(mtype, "Direwolf")
     sms_reason = f" ({reason})" if reason else ""
     if reason.endswith(" missing"):
         hw_line = (f" Diagnosis: its radio interface ({reason}) is not present in "
@@ -1116,8 +1160,11 @@ def _modem_alert_text(name, kind, attempt_no, mtype, reason=""):
     elif kind == "failed":
         headline = f"{name} DOWN — auto-restart FAILED"
         email = (f"{name} ({what}) is still down after {MODEM_RESTART_MAX} restart "
-                 f"attempts as of {now}. Manual intervention needed — check the "
-                 f"USB soundcard / Digirig connection, then relaunch Direwolf.")
+                 f"attempts as of {now}. Manual intervention needed — "
+                 + ("it keeps exiting after launch; check the Windows Application "
+                    "log for its crash, then try Restart BPQ Stack."
+                    if mtype == "process" else
+                    "check the USB soundcard / Digirig connection, then relaunch Direwolf."))
         sms   = f"{name} STILL DOWN"
     elif kind == "recovery":
         headline = f"{name} recovered"
@@ -1129,6 +1176,10 @@ def _modem_alert_text(name, kind, attempt_no, mtype, reason=""):
             email = (f"{name} TNC (VARA) is down as of {now} — soundcard missing or "
                      f"process not running. Use the dashboard's Restart BPQ Stack "
                      f"button to recover the full node.")
+        elif mtype == "process":
+            email = (f"{name} is not running as of {now} (crashed or closed). "
+                     f"BPQ32 itself may still answer, so the node can look up "
+                     f"while this is down.")
         else:
             email = (f"{name} ({what}) stopped responding as of {now} — the "
                      f"Direwolf process is not running.")
@@ -1159,7 +1210,11 @@ def _send_modem_alerts_batch(events):
     any_down = any(kind != "recovery" for _, kind, _, _, _ in events)
     if any_down:
         # One session-level cause for the whole batch — it hits every modem at once.
-        _, sess_state = _stack_session()
+        # Audio loss explains modems, not a crashed BPQMail — only blame the
+        # session when a modem is among the casualties.
+        modem_down = any(kind != "recovery" and mtype != "process"
+                         for _, kind, _, mtype, _ in events)
+        _, sess_state = _stack_session() if modem_down else (None, None)
         if (sess_state or "").lower() == "disc":
             email_body += ("\n\nLikely cause: the node's Windows session is DISCONNECTED "
                            "(Remote Desktop closed without return_to_console.bat), so no "
@@ -1295,8 +1350,8 @@ def _relaunch_direwolf(req_name="", force=False, source="dashboard"):
         states = _node_state.get("modems", {}) or {}
         for m in _modems:
             nm = m["name"]
-            if m.get("type", "direwolf") == "vara":
-                continue   # VARA can't be relaunched standalone — needs the stack
+            if m.get("type", "direwolf") != "direwolf":
+                continue   # VARA needs the stack; [app:*] programs aren't Direwolf
             if req_name:
                 if nm == req_name:
                     targets.append(m)
