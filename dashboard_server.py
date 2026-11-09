@@ -763,6 +763,9 @@ def _load_modem_cfg():
                 "config":      s.get("config", fallback=""),
                 "log":         s.get("log", fallback=""),
                 "autorestart": s.getboolean("autorestart", fallback=False),
+                # [app:BPQMail] only: its Mail folder, scanned for crash-trigger
+                # messages before each relaunch (see _quarantine_bad_mail).
+                "mail_dir":    s.get("mail_dir", fallback="").strip(),
             })
         if _modems:
             print(f"  Modem monitoring: {', '.join(m['name'] for m in _modems)}")
@@ -944,6 +947,55 @@ def _kill_direwolf(m):
         _log_modem(m.get("name", "?"), f"could not stop Direwolf: {type(e).__name__}: {e}")
 
 
+MAIL_QUARANTINE_DIR  = SCRIPT_DIR / "backups" / "quarantine-auto"
+MAIL_SCAN_MAX_AGE_S  = 3 * 86400   # only recent arrivals can be the new trigger
+
+
+def _quarantine_bad_mail(m):
+    """Move recently received BPQMail message files that use bare-CR line
+    endings out of the Mail folder, before BPQMail is relaunched.
+
+    BPQMail 6.0.25.1 crashes (access violation at offset 0x35c09) on such a
+    message at its next forward run and again ~10-20 s after every relaunch,
+    so relaunching alone can't recover it. Seen 2026-11-05 (m_005135) and
+    2026-11-09 (m_005220/5221): HP2DFA's daily bulletins relayed through a
+    non-BPQ hop, every other message being CRLF. Moving the file out fixed it
+    both times; BPQMail then drops the message's index entry by itself. Only
+    runs while BPQMail is down, so a running BPQMail never loses a file it has
+    open. Files are moved, never deleted. Returns the names moved."""
+    name = m.get("name", "?")
+    mail_dir = Path(m["mail_dir"])
+    moved = []
+    try:
+        cutoff = time.time() - MAIL_SCAN_MAX_AGE_S
+        for f in mail_dir.glob("*.mes"):
+            try:
+                if f.stat().st_mtime < cutoff:
+                    continue
+                data = f.read_bytes()
+            except OSError as e:
+                _log_modem(name, f"mail scan: could not read {f.name}: {e}")
+                continue
+            bare_cr = data.count(b"\r") - data.count(b"\r\n")
+            if bare_cr <= 2:
+                continue
+            MAIL_QUARANTINE_DIR.mkdir(parents=True, exist_ok=True)
+            dest = MAIL_QUARANTINE_DIR / f"{f.name}.{datetime.now():%Y%m%d-%H%M%S}"
+            try:
+                f.replace(dest)
+                moved.append(f.name)
+                _log_modem(name, f"quarantined {f.name} ({bare_cr} bare-CR line endings) "
+                                 f"to {dest}")
+            except OSError as e:
+                _log_modem(name, f"could not quarantine {f.name}: {e}")
+    except Exception as e:
+        _log_modem(name, f"mail scan failed: {type(e).__name__}: {e}")
+    if moved:
+        _log_notification(f"{name}: quarantined {', '.join(moved)} before relaunch "
+                          f"(bare-CR messages crash BPQMail)")
+    return moved
+
+
 def _restart_modem(m, kill_first=False):
     """Relaunch Direwolf for this modem's config — in its own console window
     on Windows, detached (own session, output discarded) on Linux/Mac.
@@ -960,6 +1012,8 @@ def _restart_modem(m, kill_first=False):
         exe = m.get("exe")
         if not exe:
             return (False, "exe not set in cfg")
+        if m.get("mail_dir"):
+            _quarantine_bad_mail(m)
         try:
             subprocess.Popen([exe], cwd=(os.path.dirname(exe) or None),
                              **({} if IS_WINDOWS else {"start_new_session": True,

@@ -265,6 +265,10 @@ displayfusion_profile =
 # enabled      = true
 # exe          = C:\Program Files (x86)\BPQ32\BPQMail.exe
 # autorestart  = true
+# ; Optional, BPQMail only. Before each relaunch, recent messages in this folder
+# ; with bare-CR line endings are moved to backups/quarantine-auto/. BPQMail
+# ; 6.0.25.1 crashes on them at every start, so a relaunch alone can't recover.
+# mail_dir     = C:\Users\YourUser\AppData\Roaming\BPQ32\BPQMailChat\Mail
 #
 # [app:BPQChat]
 # enabled      = true
