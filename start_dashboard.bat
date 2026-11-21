@@ -63,5 +63,8 @@ REM -u is not optional here: with stdout redirected to a file Python
 REM block-buffers it, so a crash would lose the last several KB of
 REM output -- exactly the part explaining the crash.
 echo [dashboard] Starting dashboard_server.py...
-start "BPQ Dashboard Server" /MIN cmd.exe /c ""%PYTHON%" -u dashboard_server.py >> dashboard_server.log 2>&1"
+REM Hidden since 2026-11-21: a /MIN console became a stray empty Windows
+REM Terminal window. A hidden console is never handed to Windows Terminal.
+REM The DASHBOARD tab in the BPQ-Node window shows the log.
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "Start-Process -FilePath '%DASH%run_server_hidden.cmd' -ArgumentList '%PYTHON%' -WorkingDirectory '%DASH%' -WindowStyle Hidden"
 endlocal & exit /b 0
