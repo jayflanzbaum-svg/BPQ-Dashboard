@@ -1165,8 +1165,8 @@ def caller_daily_modes(s, call: str, cv: dict) -> dict:
         day[m] = day.get(m, 0) + n
     return out
 
-def caller_mode_counts(s, call: str, cv: dict) -> dict:
-    """One caller's inbound connects split by the mode each came in on, for the
+def caller_mode_counts(s, call: str, cv: dict) -> tuple:
+    """(exact, estimated) per-mode connect counts for one caller, for the
     "Inbound connects by mode" bars. Exact for every day s.mode_connects
     covers (logs + the per-day DB table). Connects with no per-mode record —
     the history from before this was tracked, only in the caller's total — go
@@ -1175,6 +1175,7 @@ def caller_mode_counts(s, call: str, cv: dict) -> dict:
     than one."""
     modes = resolve_modes(cv.get("modes", set()), cv.get("freqs", ()))
     counts: dict = {}
+    est: dict = {}
     for (c, _iso, m), n in s.mode_connects.items():
         if c != call:
             continue
@@ -1185,8 +1186,8 @@ def caller_mode_counts(s, call: str, cv: dict) -> dict:
         older = sorted(m for m in modes if m not in (MODE_DATA2G, MODE_MESH, MODE_SOUNDMODEM)) \
                 or sorted(modes)
         for i, m in enumerate(older):
-            counts[m] = counts.get(m, 0) + rest // len(older) + (1 if i < rest % len(older) else 0)
-    return counts
+            est[m] = est.get(m, 0) + rest // len(older) + (1 if i < rest % len(older) else 0)
+    return counts, est
 
 
 def mode_tags(modes: set, freqs=()) -> str:
@@ -1347,20 +1348,35 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
         )
 
     # mode bars — each connect counted once, under the mode it came in on
-    mc: dict = {}
+    mc: dict = {}      # exact: from per-day mode records
+    mc_est: dict = {}  # estimated: connects from before per-mode tracking
     for call, cv in s.bbs_callers.items():
-        for m, n in caller_mode_counts(s, call, cv).items():
+        _ex, _es = caller_mode_counts(s, call, cv)
+        for m, n in _ex.items():
             mc[m] = mc.get(m, 0) + n
-    max_mc = max(mc.values()) if mc else 1
+        for m, n in _es.items():
+            mc_est[m] = mc_est.get(m, 0) + n
+    mc_tot = {m: mc.get(m, 0) + mc_est.get(m, 0) for m in set(mc) | set(mc_est)}
+    max_mc = max(mc_tot.values()) if mc_tot else 1
     mode_bars_parts = []
-    for m, cnt in sorted(mc.items(), key=lambda x: x[1], reverse=True):
+    for m, cnt in sorted(mc_tot.items(), key=lambda x: x[1], reverse=True):
         col = MODE_COLORS.get(m, "#8957e5")
+        ex, es = mc.get(m, 0), mc_est.get(m, 0)
+        tip = (f"{ex} counted from per-day logs + {es} estimated from older history"
+               if es else f"{ex} counted from per-day logs")
         mode_bars_parts.append(
-            f"<div class='br'><div class='bl'>{m}</div>"
-            f"<div class='bt'><div class='bf' style='width:{pct(cnt,max_mc)}%;background:{col}'></div></div>"
+            f"<div class='br' title='{tip}'><div class='bl'>{m}</div>"
+            f"<div class='bt' style='display:flex'>"
+            f"<div class='bf' style='width:{pct(ex,max_mc)}%;background:{col};border-radius:4px 0 0 4px'></div>"
+            f"<div class='bf' style='width:{pct(es,max_mc)}%;background:{col};opacity:.35'></div></div>"
             f"<div class='bc'>{cnt}</div></div>"
         )
     mode_bars = "".join(mode_bars_parts)
+    mode_est_total = sum(mc_est.values())
+    mode_note_all = (f"Solid = counted per connect from the logs (since the per-day record began); "
+                     f"faded = {mode_est_total} older connects whose mode wasn't recorded, "
+                     f"estimated from each caller's known modes."
+                     if mode_est_total else "")
 
     # Split bbs_callers into: interactive users (humans) vs inbound forwarders (peer BBSs)
     interactive_callers = {k:v for k,v in s.bbs_callers.items()
@@ -2598,7 +2614,8 @@ body.dark #wlc-text,body.dark #em-input{{background:#0f172a;border-color:#334155
     </table>
     <div style="margin-top:18px">
       <div class="sl">Inbound connects by mode</div>
-      {mode_bars}
+      <div id="mode-bars">{mode_bars}</div>
+      <div id="mode-note" style="font-size:.72rem;color:#94a3b8;margin-top:6px">{mode_note_all}</div>
     </div>
   </div>
   <div class="card">
@@ -2831,6 +2848,41 @@ const GW_QRZ     = {gw_qrz_json};
 // BBS caller -> {{iso day: {{mode: connects}}}}, modes already resolved (VARA HF/FM, SoundModem...)
 const BBS_MODE_DAILY = {bbs_mode_daily_json};
 const MODE_CLS   = {json.dumps(MODE_TAG_CLS)};
+const MODE_COL   = {json.dumps(MODE_COLORS)};
+
+// ── "Inbound connects by mode" bars: follow the date filter ──────────────────
+// All Data keeps the server-rendered bars (exact + estimated older history).
+// In a range, sum the per-day records inside it. Days whose connects have no
+// mode record (before per-mode tracking) are counted in the note, not guessed.
+let _modeBarsOrig=null, _modeNoteOrig='';
+function renderModeBars(from, to, showAll) {{
+  const box=document.getElementById('mode-bars'), note=document.getElementById('mode-note');
+  if(!box) return;
+  if(_modeBarsOrig===null){{ _modeBarsOrig=box.innerHTML; _modeNoteOrig=note?note.innerHTML:''; }}
+  if(showAll){{ box.innerHTML=_modeBarsOrig; if(note) note.innerHTML=_modeNoteOrig; return; }}
+  const mc={{}}; let attributed=0, first='';
+  for(const days of Object.values(BBS_MODE_DAILY)){{
+    for(const [d,mm] of Object.entries(days)){{
+      if(!first||d<first) first=d;
+      if(d<from||d>to) continue;
+      for(const [m,n] of Object.entries(mm)){{ mc[m]=(mc[m]||0)+n; attributed+=n; }}
+    }}
+  }}
+  let inbound=0;
+  document.querySelectorAll('#daily-tbody tr').forEach(tr=>{{
+    const d=tr.dataset.date;
+    if(d&&d>=from&&d<=to) inbound+=parseInt(tr.cells[2]?.dataset?.v||'0',10)||0;
+  }});
+  const rows=Object.entries(mc).sort((a,b)=>b[1]-a[1]);
+  const mx=rows.length?rows[0][1]:1;
+  box.innerHTML=rows.length?rows.map(([m,n])=>
+    `<div class='br'><div class='bl'>${{m}}</div><div class='bt'><div class='bf' style='width:${{Math.round(100*n/mx)}}%;background:${{MODE_COL[m]||'#8957e5'}}'></div></div><div class='bc'>${{n}}</div></div>`
+  ).join(''):"<div style='color:#94a3b8;font-size:.8rem;padding:8px 0'>No inbound connects with a recorded mode in this date range.</div>";
+  const missing=inbound-attributed;
+  if(note) note.textContent=missing>0
+    ? `${{missing}} of this range's ${{inbound}} inbound connects have no mode record, so they are not in the bars.`
+    : (first&&from<first ? `Mode records begin ${{first}}; connects on earlier days are not broken down by mode.` : '');
+}}
 
 // ── BBS table Mode column: only the modes used inside the selected range ─────
 // All Data keeps the server-rendered all-time modes. In a range, show the modes
@@ -3160,6 +3212,7 @@ function filterByRange(from, to, showAll) {{
   }});
 
   renderBbsModes(from, to, showAll);
+  renderModeBars(from, to, showAll);
 
   // 3. Filter gateway rows
   document.querySelectorAll('#gw-tbody tr').forEach(tr=>{{
