@@ -274,3 +274,21 @@ displayfusion_profile =
 # enabled      = true
 # exe          = C:\Program Files (x86)\BPQ32\BPQChat.exe
 # autorestart  = true
+
+
+# ---------------------------------------------------------------------------
+# Modes — which modem a session came in on. BPQ's ConnectLog names the driver,
+# not the modem: Data2G is logged as "VARA", a soundmodem session as AX.25, and
+# a MeshCore-bridge session as "TELNET". The dashboard works out the real modem
+# from the BPQ port number (BBS log) and the telnet login name (Telnet log).
+# Ports are read from the PORT blocks of bpq32.cfg, found one folder above
+# log_dir: DRIVER=UZ7HO -> SoundModem, DRIVER=VARA -> Data2G / VARA FM / VARA HF
+# (by the port's ID and ADDR lines), a KISS port -> AX.25. Everything here is
+# optional; set it only when the automatic answer is wrong.
+# ---------------------------------------------------------------------------
+# [modes]
+# bpq_cfg    = C:\Users\YourUser\AppData\Roaming\BPQ32\bpq32.cfg
+# port_2     = SoundModem        ; port_N = the mode name to show for BPQ port N
+# port_5     = Data2G
+# mesh_users = n0call-mesh       ; telnet USER= names the mesh bridge logs in with
+#                                ; (default: any login name containing "mesh")

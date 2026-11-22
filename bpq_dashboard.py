@@ -50,6 +50,35 @@ CACHE_FILE    = "qrz_cache.json"
 QRZ_URL       = "https://xmldata.qrz.com/xml/current/"
 QRZ_THROTTLE  = 0.5   # seconds between requests
 
+# ─── MODES ─────────────────────────────────────────────────────────────────────
+# BPQ's ConnectLog names the DRIVER, not the modem: a Data2G session is logged
+# as "VARA" (it speaks VARA's TCP interface), and a MeshCore session as "TELNET"
+# (the bridge logs in over telnet). The modem is recovered from elsewhere:
+#   - the BBS log's "Incoming Connect ... on Port N" plus PORT_MODES, which maps
+#     a BPQ port number to its modem (read from bpq32.cfg, see load_port_modes);
+#   - the Telnet log's "User=" line for mesh logins (see parse_telnet_log).
+MODE_SOUNDMODEM = "SoundModem"
+MODE_DATA2G     = "Data2G"
+MODE_MESH       = "Mesh"
+
+# Modes a port number can pin down more precisely than the ConnectLog can.
+PORT_SPECIFIC_MODES = {"VARA HF", "VARA FM", MODE_DATA2G, MODE_SOUNDMODEM}
+# Any of these makes a bare "VARA" from the ConnectLog redundant.
+VARA_FAMILY = {"VARA HF", "VARA FM", MODE_DATA2G}
+
+PORT_MODES   = {}                                  # BPQ port number → mode; set by main()
+MESH_USER_RE = re.compile(r"mesh", re.IGNORECASE)  # telnet login names that are mesh users
+
+# Tag CSS class and bar colour per mode (anything else: "tw" / purple).
+MODE_TAG_CLS = {
+    "VARA HF": "tv", "VARA FM": "tv2", "NETROM": "tn", "AX.25": "ta",
+    MODE_SOUNDMODEM: "tsm", MODE_DATA2G: "td2", MODE_MESH: "tm",
+}
+MODE_COLORS = {
+    "VARA HF": "#1a9e5c", "VARA FM": "#f97316", "NETROM": "#1f6feb", "AX.25": "#e3b341",
+    MODE_SOUNDMODEM: "#0d9488", MODE_DATA2G: "#e11d48", MODE_MESH: "#0891b2",
+}
+
 
 # ─── MAIDENHEAD → LAT/LNG ─────────────────────────────────────────────────────
 
@@ -239,9 +268,10 @@ def strip_ssid(call: str) -> str:
     return call.split("-")[0].upper()
 
 def find_logs(log_dir: str, days: int) -> dict:
-    files = {"bbs": [], "cms": [], "connect": [], "debug": []}
+    files = {"bbs": [], "cms": [], "connect": [], "debug": [], "telnet": []}
     patterns = [("bbs","log_*_BBS.txt"),("cms","CMSAccess_*.log"),
-                ("connect","ConnectLog_*.log"),("debug","log_*_DEBUG.txt")]
+                ("connect","ConnectLog_*.log"),("debug","log_*_DEBUG.txt"),
+                ("telnet","Telnet_*.log")]
     if days == 0:
         # Grab every matching file regardless of age
         for kind, pat in patterns:
@@ -295,6 +325,11 @@ class Stats:
         self.station_dates = {}   # base_call → set of ISO date strings active
         self.crash_dates   = []   # ISO dates of crashes
         self.new_bbs_guests = set() # callsigns appearing for first time this run
+        self.uz7ho_in_connectlog = False  # ConnectLog names soundmodem sessions itself
+        # (call, ISO date, mode as the parser named it) → inbound connects that
+        # day. Feeds "Inbound connects by mode"; kept per day so the DB can
+        # refresh days still in the logs and keep days whose logs are gone.
+        self.mode_connects = defaultdict(int)
 
     def record_grid(self, call: str, grid: str):
         base = strip_ssid(call)
@@ -504,10 +539,208 @@ def parse_cms_access(files, s: Stats):
         s.date_range = (sorted(all_dates)[0], sorted(all_dates)[-1])
 
 
-def parse_connect_log(files, s: Stats):
+def load_port_modes(bpq_cfg_path) -> dict:
+    """Map each BPQ port number to its modem, from the PORT blocks of bpq32.cfg:
+    DRIVER=UZ7HO → SoundModem; DRIVER=VARA → Data2G when the block mentions
+    data2g (it borrows the VARA driver), VARA FM when it mentions VARA FM,
+    otherwise VARA HF; a KISS port → AX.25. Other ports (Telnet, AX/IP) are
+    left out — the ConnectLog already names those correctly."""
+    ports = {}
+    try:
+        with open(bpq_cfg_path, encoding="latin-1") as f:
+            lines = f.readlines()
+    except OSError as e:
+        print(f"  WARNING: can't read {bpq_cfg_path} ({e}). SoundModem and Data2G "
+              f"sessions will show as AX.25 / VARA unless [modes] port_N is set "
+              f"in bpq_dashboard.cfg.")
+        return ports
+
+    def classify(text: str):
+        drv = re.search(r"\bDRIVER\s*=\s*(\w+)", text, re.IGNORECASE)
+        drv = drv.group(1).upper() if drv else ""
+        if drv == "UZ7HO":
+            return MODE_SOUNDMODEM
+        if drv == "VARA":
+            if re.search(r"data2g", text, re.IGNORECASE):
+                return MODE_DATA2G
+            return "VARA FM" if re.search(r"VARA\s*FM", text, re.IGNORECASE) else "VARA HF"
+        if re.search(r"\bPROTOCOL\s*=\s*KISS\b", text, re.IGNORECASE):
+            return "AX.25"
+        return None
+
+    for num, text in _port_blocks(lines):
+        mode = classify(text)
+        if mode:
+            ports[num] = mode
+    return ports
+
+
+def _port_blocks(lines):
+    """Yield (port number, block text) for each PORT...ENDPORT block of a
+    bpq32.cfg, comments stripped."""
+    block = None
+    for raw in lines:
+        line = raw.split(";", 1)[0].strip()
+        if line.upper() == "PORT":
+            block = []
+        elif line.upper() == "ENDPORT":
+            if block:
+                text = " ".join(block)
+                num  = re.search(r"\bPORTNUM\s*=\s*(\d+)", text, re.IGNORECASE)
+                if num:
+                    yield int(num.group(1)), text
+            block = None
+        elif block is not None and line:
+            block.append(line)
+
+
+def load_vara_sessions(bpq_cfg_path) -> dict:
+    """Read the session logs VARA HF and VARA FM write themselves, so a VARA
+    connect that never reaches the BBS can still be placed on its port.
+
+    The ConnectLog writes "Mode VARA" for every port on the VARA driver — VARA
+    HF, VARA FM and Data2G — and carries no port number; the BBS log has the
+    port but only for sessions that reach the BBS. VARA HF/FM log every session
+    they carry ("CALL connected"), Data2G logs none to a file. So a "VARA"
+    ConnectLog entry found in a VARA program's log was on that program's port,
+    and one found in none of them was on Data2G (resolve_vara_port).
+
+    The log is found from the PATH on each VARA port's ADDR line (VARAHF.log /
+    VARAFM.log beside the exe). Timestamps are UTC, like the ConnectLog (checked
+    2026-11-22: 77 of 77 sessions agreed with the BBS log's port number).
+    Returns {port: {"calls": {CALL: [datetime]}, "start": dt, "end": dt}}."""
+    sessions = {}
+    try:
+        with open(bpq_cfg_path, encoding="latin-1") as f:
+            lines = f.readlines()
+    except OSError:
+        return sessions
+    line_re = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\s+(.*)")
+    for num, text in _port_blocks(lines):
+        if not re.search(r"\bDRIVER\s*=\s*VARA\b", text, re.IGNORECASE):
+            continue
+        if re.search(r"data2g", text, re.IGNORECASE):
+            continue                                  # writes no log of its own
+        pm = re.search(r'\bPATH\s+("([^"]+)"|\S+)', text, re.IGNORECASE)
+        if not pm:
+            continue
+        folder = os.path.dirname((pm.group(2) or pm.group(1)).strip('"'))
+        logfile = next((os.path.join(folder, n) for n in ("VARAHF.log", "VARAFM.log")
+                        if os.path.exists(os.path.join(folder, n))), None)
+        if not logfile:
+            continue
+        calls, first, last = {}, None, None
+        for ln in read_file(logfile):
+            m = line_re.match(ln)
+            if not m:
+                continue
+            try:
+                when = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                continue
+            first = first or when
+            last = when
+            cm = re.match(r"(\S+) connected\b", m.group(2))   # not "Connected to X" (outbound)
+            if cm:
+                calls.setdefault(cm.group(1).upper(), []).append(when)
+        if first:
+            sessions[num] = {"calls": calls, "start": first, "end": last, "log": logfile}
+    return sessions
+
+
+def resolve_vara_port(vara_sessions: dict, call: str, when: datetime):
+    """Which VARA-driver port a ConnectLog "Mode VARA" session came in on, or
+    None if unknown. A match within 3 s in a VARA program's log names that
+    port; no match anywhere, with every VARA log covering this moment, means
+    the session was on the one VARA-driver port that keeps no log (Data2G)."""
+    if not vara_sessions:
+        return None
+    call = call.upper()
+    for port, v in vara_sessions.items():
+        if any(abs((t - when).total_seconds()) <= 3 for t in v["calls"].get(call, ())):
+            return port
+    others = [p for p, m in PORT_MODES.items() if m == MODE_DATA2G]
+    covered = all(v["start"] <= when <= v["end"] for v in vara_sessions.values())
+    return others[0] if len(others) == 1 and covered else None
+
+
+def parse_telnet_log(files) -> dict:
+    """Find mesh logins in BPQ's Telnet log. The MeshCore bridge logs each mesh
+    user in over telnet, so the ConnectLog shows those sessions as plain
+    "TELNET"; only the login name (matched by MESH_USER_RE) tells them apart.
+    Returns base callsign → [datetime of each mesh login].
+
+    NOTE: unlike the ConnectLog and BBS log (UTC), Telnet log timestamps are
+    LOCAL time, dd/mm/yyyy (verified on N4SFL, Nov 2026: a 15:34:50 login here
+    is the 20:34:50 ConnectLog entry). parse_connect_log converts to match."""
+    line_re = re.compile(
+        r"^(\d{2}/\d{2}/\d{4} \d{2}:\d{2}:\d{2})\s+(\d+)\s+\S+\s+"
+        r"(User|Call Accepted Callsign)=(\S+)")
+    logins = {}
+    for fp in files:
+        pending = {}   # telnet connection number → login name awaiting acceptance
+        for line in read_file(fp):
+            m = line_re.match(line)
+            if not m:
+                continue
+            ts, conn, kind, val = m.groups()
+            if kind == "User":
+                pending[conn] = val
+                continue
+            if not MESH_USER_RE.search(pending.pop(conn, "")):
+                continue
+            try:
+                when = datetime.strptime(ts, "%d/%m/%Y %H:%M:%S")
+            except ValueError:
+                continue
+            logins.setdefault(strip_ssid(val), []).append(when)
+    return logins
+
+
+def _take_mesh_login(mesh_logins: dict, call: str, file_date6: str, hms: str) -> bool:
+    """True when a ConnectLog TELNET connect (UTC) lines up, within a few
+    seconds, with a mesh login for the same callsign from parse_telnet_log
+    (local time). Each login is matched once."""
+    pending = mesh_logins.get(strip_ssid(call))
+    if not pending:
+        return False
+    try:
+        local = (datetime.strptime("20" + file_date6 + " " + hms, "%Y%m%d %H:%M:%S")
+                 .replace(tzinfo=timezone.utc).astimezone().replace(tzinfo=None))
+    except ValueError:
+        return False
+    for i, when in enumerate(pending):
+        if abs((when - local).total_seconds()) <= 5:
+            del pending[i]
+            return True
+    return False
+
+
+def apply_port_modes(s: Stats):
+    """Give each BBS caller the modem-specific mode for the BPQ ports the BBS
+    log saw them on (Data2G, SoundModem, VARA HF, VARA FM). The bare "VARA" the
+    ConnectLog wrote for the same sessions is dropped later by resolve_modes.
+    A soundmodem session is AX.25 underneath, so its "AX.25" is dropped here —
+    unless the caller was also seen on a real AX.25 port, or this BPQ build
+    names soundmodem sessions in the ConnectLog itself (then AX.25 means the
+    packet port). Call before db_load: AX.25 from history is real."""
+    for cv in s.bbs_callers.values():
+        port_modes = {PORT_MODES[p] for p in cv.get("ports", ()) if p in PORT_MODES}
+        specific   = port_modes & PORT_SPECIFIC_MODES
+        if not specific:
+            continue
+        cv["modes"] |= specific
+        if (MODE_SOUNDMODEM in specific and "AX.25" not in port_modes
+                and not s.uz7ho_in_connectlog):
+            cv["modes"].discard("AX.25")
+
+
+def parse_connect_log(files, s: Stats, mesh_logins=None, vara_sessions=None):
     re_conn = re.compile(
         r"^(\d{2}:\d{2}:\d{2})\s+Call from\s+(\S+)(?:\s+at Node \S+)?\s+to\s+(\S+)\s+Mode\s+(.+)"
     )
+    mesh_logins = mesh_logins or {}
+    vara_sessions = vara_sessions or {}
     # Gateway ports — connects here are Winlink RMS users
     GATEWAY_PORTS = {f"{HOME_CALL}-10", f"{HOME_CALL}-11"}
 
@@ -519,7 +752,27 @@ def parse_connect_log(files, s: Stats):
             if cm:
                 call = strip_ssid(cm.group(2))
                 dest = cm.group(3)
-                mode = cm.group(4).strip()   # e.g. "VARA HF", "VARA FM", "AX.25"
+                mode = cm.group(4).strip()   # the DRIVER: "VARA", "AX.25", "TELNET", "NETROM"
+                if mode.upper() == "UZ7HO":
+                    mode = MODE_SOUNDMODEM
+                    s.uz7ho_in_connectlog = True
+                elif mode.upper() == "TELNET" and _take_mesh_login(
+                        mesh_logins, cm.group(2), file_date, cm.group(1)):
+                    mode = MODE_MESH
+                elif (mode.upper() == "VARA" and vara_sessions
+                        and not cm.group(2).upper().startswith(HOME_CALL)):
+                    # Data2G / VARA HF / VARA FM all log as "VARA" — place the
+                    # session on its port from the VARA programs' own logs.
+                    # Inbound only: our own outbound dials ("Call from N4SFL-10
+                    # to X") are in those logs as "Connected to", not "X connected".
+                    try:
+                        _when = datetime.strptime("20" + file_date + " " + cm.group(1),
+                                                  "%Y%m%d %H:%M:%S")
+                    except ValueError:
+                        _when = None
+                    _port = resolve_vara_port(vara_sessions, cm.group(2), _when) if _when else None
+                    if _port in PORT_MODES:
+                        mode = PORT_MODES[_port]
                 # Convert UTC timestamp -> local date so a connect made shortly
                 # before midnight UTC (= late evening local) lands in the
                 # correct local-day bucket.
@@ -552,6 +805,12 @@ def parse_connect_log(files, s: Stats):
                     s.bbs_callers[call] = {"connects":0,"modes":set(),"grid":""}
                 s.bbs_callers[call]["connects"] += 1
                 s.bbs_callers[call]["modes"].add(mode)
+                try:
+                    _miso = datetime.strptime("20" + local_date, "%Y%m%d").strftime("%Y-%m-%d")
+                except ValueError:
+                    _miso = ""
+                if _miso:
+                    s.mode_connects[(call, _miso, mode)] += 1
                 # Node port (-8) = node user (apps, NODES, onward connects);
                 # anything else (-1 BBS appl, NETROM to -1) = straight to the BBS.
                 # A node caller who then types BBS also gets "bbs" from
@@ -566,7 +825,16 @@ def parse_bbs_log(files, s: Stats):
     radio_re    = re.compile(r"^(\d{6})\s+\S+\s+>(\w[\w-]*)\s+RADIO\s+([\d.]+)")
     ok_re       = re.compile(r"\*\*\* Connected to|}\s+Connected to")
     fail_re     = re.compile(r"VARA\} Failure|Failure with|Can't Connect|Error - Port|Channel is busy")
-    call_in_re  = re.compile(r"\|(\w[\w-]*)\s+Incoming Connect from (\w[\w-]+)(?:.*?\bFreq (\d+))?")
+    call_in_re  = re.compile(r"\|(\w[\w-]*)\s+Incoming Connect from (\w[\w-]+)"
+                             r"(?:\s+on Port (\d+))?(?:.*?\bFreq (\d+))?")
+    # Outbound script line naming the BPQ port: ">PEER  ATTACH 5" or ">PEER  C 2 CALL"
+    out_port_re = re.compile(r"^\d{6}\s+\S+\s+>\w[\w-]*\s+(?:ATTACH|C)\s+(\d+)(?:\s|$)")
+
+    def add_peer_mode(peer, iso, mode):
+        s.forward_peers[peer]["modes"].add(mode)
+        entry = s.forward_peers_daily.get(peer, {}).get(iso)
+        if entry is not None and mode not in entry.setdefault("modes", []):
+            entry["modes"].append(mode)
 
     def freq_to_mode(freq_mhz: float) -> str:
         if 1.8 <= freq_mhz <= 30.0:
@@ -583,6 +851,7 @@ def parse_bbs_log(files, s: Stats):
         inbound_msgs_rx = 0       # messages received this inbound session
         inbound_msgs_tx = 0       # messages sent this inbound session
         current_freq    = None    # frequency for current outbound attempt
+        current_pmode   = None    # modem of the port the current outbound attempt uses
         line_date6      = None    # YYMMDD from current line
 
         for line in read_file(fp):
@@ -603,6 +872,7 @@ def parse_bbs_log(files, s: Stats):
                 current_peer  = strip_ssid(co.group(3))
                 peer_attempt  = True
                 current_freq  = None  # reset — RADIO line comes after
+                current_pmode = None  # reset — ATTACH / C n line comes after
                 if current_peer in ("RMS", HOME_CALL):
                     peer_attempt = False
                     continue
@@ -616,21 +886,24 @@ def parse_bbs_log(files, s: Stats):
                 s.forward_peers_daily[current_peer][line_iso]["attempts"] += 1
                 continue
 
+            # ATTACH n / C n — the port this attempt goes out on. When the port
+            # pins down the modem (Data2G, SoundModem, VARA HF/FM) that wins
+            # over the frequency guess below.
+            opm = out_port_re.match(line)
+            if opm and peer_attempt and current_peer:
+                current_pmode = PORT_MODES.get(int(opm.group(1)))
+                if current_pmode in PORT_SPECIFIC_MODES:
+                    add_peer_mode(current_peer, line_iso, current_pmode)
+                continue
+
             # RADIO line — frequency for current outbound attempt
             rm = radio_re.match(line)
             if rm and peer_attempt and current_peer:
                 try:
                     freq_mhz = float(rm.group(3))
                     current_freq = freq_mhz
-                    mode = freq_to_mode(freq_mhz)
-                    s.forward_peers[current_peer]["modes"].add(mode)
-                    # Store mode in daily entry too
-                    if current_peer in s.forward_peers_daily and line_iso in s.forward_peers_daily[current_peer]:
-                        entry = s.forward_peers_daily[current_peer][line_iso]
-                        if "modes" not in entry:
-                            entry["modes"] = []
-                        if mode not in entry["modes"]:
-                            entry["modes"].append(mode)
+                    if current_pmode not in PORT_SPECIFIC_MODES:
+                        add_peer_mode(current_peer, line_iso, freq_to_mode(freq_mhz))
                 except ValueError:
                     pass
                 continue
@@ -641,7 +914,8 @@ def parse_bbs_log(files, s: Stats):
                     if current_peer in s.forward_peers_daily and line_iso in s.forward_peers_daily.get(current_peer, {}):
                         s.forward_peers_daily[current_peer][line_iso]["successes"] += 1
                     # If no frequency was set for this attempt, detect NETROM from the } pattern
-                    if current_freq is None and "} Connected to" in line:
+                    if (current_freq is None and "} Connected to" in line
+                            and current_pmode not in PORT_SPECIFIC_MODES):
                         s.forward_peers[current_peer]["modes"].add("NETROM")
                     peer_attempt = False
                 elif fail_re.search(line):
@@ -665,9 +939,16 @@ def parse_bbs_log(files, s: Stats):
                     last_incoming, {"connects": 0, "modes": set(), "grid": ""})
                 entry.setdefault("access", set()).add("bbs")
                 # Capture the RF frequency BPQ logs for this inbound connect
-                # (Hz). NETROM node connects have no Freq field → group(3) None.
+                # (Hz). NETROM node connects have no Port/Freq fields → None.
+                # The port number is what identifies the modem — see
+                # apply_port_modes.
                 if ic.group(3):
-                    entry.setdefault("freqs", set()).add(int(ic.group(3)))
+                    entry.setdefault("ports", set()).add(int(ic.group(3)))
+                if ic.group(4):
+                    entry.setdefault("freqs", set()).add(int(ic.group(4)))
+                    if ic.group(3):
+                        entry.setdefault("port_freqs", {}).setdefault(
+                            int(ic.group(3)), set()).add(int(ic.group(4)))
 
             # B2 forwarding protocol detection on inbound sessions.
             # Two protocol variants we count for message-type breakdown:
@@ -839,13 +1120,14 @@ def resolve_modes(modes, freqs=()) -> set:
     """Resolve the bare "VARA" that ConnectLog writes for BOTH the VARA HF and
     VARA FM ports into the specific mode, using the station's connect
     frequencies: HF-only → VARA HF, VHF/UHF-only → VARA FM. A bare VARA is
-    dropped when a specific VARA mode is already known, and left as plain
-    "VARA" when the frequencies are missing or span both (can't tell)."""
+    dropped when a specific VARA-driver mode is already known (VARA HF,
+    VARA FM, or Data2G — which the ConnectLog also calls "VARA"), and left as
+    plain "VARA" when the frequencies are missing or span both (can't tell)."""
     modes = set(modes)
     if "VARA" not in modes:
         return modes
     modes.discard("VARA")
-    if modes & {"VARA HF", "VARA FM"}:
+    if modes & VARA_FAMILY:
         return modes
     hf  = any(0 < hz <= 30_000_000 for hz in freqs)
     vhf = any(hz > 30_000_000 for hz in freqs)
@@ -857,17 +1139,38 @@ def resolve_modes(modes, freqs=()) -> set:
         modes.add("VARA")
     return modes
 
+def caller_mode_counts(s, call: str, cv: dict) -> dict:
+    """One caller's inbound connects split by the mode each came in on, for the
+    "Inbound connects by mode" bars. Exact for every day s.mode_connects
+    covers (logs + the per-day DB table). Connects with no per-mode record —
+    the history from before this was tracked, only in the caller's total — go
+    to the caller's older modes (not Data2G/Mesh/SoundModem, which are too new
+    to have any), split evenly: approximate, and only for callers who used more
+    than one."""
+    modes = resolve_modes(cv.get("modes", set()), cv.get("freqs", ()))
+    counts: dict = {}
+    for (c, _iso, m), n in s.mode_connects.items():
+        if c != call:
+            continue
+        if m == "VARA":      # bare ConnectLog name: HF/FM from the frequencies, else stays "VARA"
+            m = next(iter(resolve_modes({"VARA"}, cv.get("freqs", ()))))
+        elif m == "AX.25" and MODE_SOUNDMODEM in modes and "AX.25" not in modes:
+            m = MODE_SOUNDMODEM      # a soundmodem session the ConnectLog called AX.25
+        counts[m] = counts.get(m, 0) + n
+    rest = cv.get("connects", 0) - sum(counts.values())
+    if rest > 0 and modes:
+        older = sorted(m for m in modes if m not in (MODE_DATA2G, MODE_MESH, MODE_SOUNDMODEM)) \
+                or sorted(modes)
+        for i, m in enumerate(older):
+            counts[m] = counts.get(m, 0) + rest // len(older) + (1 if i < rest % len(older) else 0)
+    return counts
+
+
 def mode_tags(modes: set, freqs=()) -> str:
-    mp = {
-        "VARA HF": "tv",
-        "VARA FM": "tv2",
-        "NETROM":  "tn",
-        "AX.25":   "ta",
-    }
     normalized = resolve_modes(modes, freqs)
     parts = []
     for m in sorted(normalized):
-        cls = mp.get(m, "tw")
+        cls = MODE_TAG_CLS.get(m, "tw")
         parts.append(f"<span class='tag {cls}'>{m}</span>")
     return " ".join(parts)
 
@@ -1020,16 +1323,15 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
             f"</tr>"
         )
 
-    # mode bars
+    # mode bars — each connect counted once, under the mode it came in on
     mc: dict = {}
-    for cv in s.bbs_callers.values():
-        for m in resolve_modes(cv["modes"], cv.get("freqs", ())):
-            mc[m] = mc.get(m, 0) + cv["connects"]
+    for call, cv in s.bbs_callers.items():
+        for m, n in caller_mode_counts(s, call, cv).items():
+            mc[m] = mc.get(m, 0) + n
     max_mc = max(mc.values()) if mc else 1
-    mcol = {"VARA HF":"#1a9e5c","VARA FM":"#f97316","NETROM":"#1f6feb","AX.25":"#e3b341"}
     mode_bars_parts = []
     for m, cnt in sorted(mc.items(), key=lambda x: x[1], reverse=True):
-        col = mcol.get(m, "#8957e5")
+        col = MODE_COLORS.get(m, "#8957e5")
         mode_bars_parts.append(
             f"<div class='br'><div class='bl'>{m}</div>"
             f"<div class='bt'><div class='bf' style='width:{pct(cnt,max_mc)}%;background:{col}'></div></div>"
@@ -1093,7 +1395,7 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
     n_inbound_forwarders = len(inbound_forwarders)
 
     # peer rows — with mode tags derived from RADIO frequency lines
-    _peer_mode_cls = {"VARA HF":"tv","VARA FM":"tv2","VARA HF":"tv","AX.25":"ta","NETROM":"tn"}
+    _peer_mode_cls = MODE_TAG_CLS
     peer_rows = ""
     for peer, pv in sorted(s.forward_peers.items(), key=lambda x: x[1]["attempts"], reverse=True)[:10]:
         pp    = pct(pv["successes"], pv["attempts"])
@@ -1186,7 +1488,7 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
         )
 
     # gateway rows — with distance
-    _gw_mode_cls = {"VARA HF":"tv","VARA FM":"tv2","AX.25":"ta","NETROM":"tn"}
+    _gw_mode_cls = MODE_TAG_CLS
     gw_rows = ""
     for call, gv in sorted(s.gateway_users.items(), key=lambda x: x[1]["sessions"], reverse=True):
         grid  = gv.get("grid","—") or "—"
@@ -1985,12 +2287,18 @@ body.dark tr:hover td{{background:#0f172a}}
 .tn{{background:#dbeafe;color:#1e40af;border:1px solid #bfdbfe}}
 .tw{{background:#f3e8ff;color:#6b21a8;border:1px solid #e9d5ff}}
 .ta{{background:#fef9c3;color:#854d0e;border:1px solid #fef08a}}
+.tsm{{background:#ccfbf1;color:#115e59;border:1px solid #99f6e4}}
+.td2{{background:#ffe4e6;color:#9f1239;border:1px solid #fecdd3}}
+.tm{{background:#cffafe;color:#155e75;border:1px solid #a5f3fc}}
 .tband{{background:#e2e8f0;color:#334155;border:1px solid #cbd5e1}}
 body.dark .tv{{background:rgba(34,197,94,.15);color:#4ade80;border-color:rgba(34,197,94,.3)}}
 body.dark .tv2{{background:rgba(249,115,22,.15);color:#fb923c;border-color:rgba(249,115,22,.3)}}
 body.dark .tn{{background:rgba(59,130,246,.15);color:#60a5fa;border-color:rgba(59,130,246,.3)}}
 body.dark .tw{{background:rgba(139,92,246,.15);color:#a78bfa;border-color:rgba(139,92,246,.3)}}
 body.dark .ta{{background:rgba(234,179,8,.15);color:#facc15;border-color:rgba(234,179,8,.3)}}
+body.dark .tsm{{background:rgba(20,184,166,.15);color:#2dd4bf;border-color:rgba(20,184,166,.3)}}
+body.dark .td2{{background:rgba(244,63,94,.15);color:#fb7185;border-color:rgba(244,63,94,.3)}}
+body.dark .tm{{background:rgba(6,182,212,.15);color:#22d3ee;border-color:rgba(6,182,212,.3)}}
 body.dark .tband{{background:rgba(148,163,184,.15);color:#cbd5e1;border-color:rgba(148,163,184,.3)}}
 
 /* ── callsign badge ── */
@@ -2515,7 +2823,7 @@ function renderPeers(from, to, showAll) {{
     return;
   }}
 
-  const modeClsMap={{'VARA HF':'tv','VARA FM':'tv2','AX.25':'ta','NETROM':'tn'}};
+  const modeClsMap={json.dumps(MODE_TAG_CLS)};
   const html=sorted.map(([peer,v])=>{{
     const pp=v.att>0?Math.round(v.suc/v.att*100):0;
     const bc=pp>=70?'#22c55e':(pp>=20?'#f59e0b':'#ef4444');
@@ -4193,6 +4501,9 @@ def db_open(script_dir: Path):
             peer TEXT, iso TEXT, attempts INTEGER DEFAULT 0,
             successes INTEGER DEFAULT 0, modes TEXT DEFAULT '',
             PRIMARY KEY(peer,iso));
+        CREATE TABLE IF NOT EXISTS mode_connects(
+            call TEXT, iso TEXT, mode TEXT, n INTEGER DEFAULT 0,
+            PRIMARY KEY(call,iso,mode));
         CREATE TABLE IF NOT EXISTS crashes(
             iso TEXT, dt TEXT, startup INTEGER DEFAULT 0, PRIMARY KEY(iso,dt));
         CREATE TABLE IF NOT EXISTS daily_msgs(
@@ -4222,16 +4533,26 @@ def db_load(conn, s: Stats):
         call = row["call"]
         db_freqs = {int(x) for x in (row["freqs"] or "").split(",") if x}
         db_access = set((row["access"] or "").split(",")) - {""}
+        db_modes  = set((row["modes"] or "").split(",")) - {""}
+        # Older rows hold only the bare "VARA" the ConnectLog writes. Pin it to
+        # VARA HF / VARA FM from the row's own frequencies (leaving out any
+        # this run saw on a Data2G port). Otherwise a station's VARA HF history
+        # would vanish the day it first connects on Data2G, because a bare
+        # VARA is dropped once any specific VARA-driver mode is known.
+        if "VARA" in db_modes and not (db_modes & VARA_FAMILY):
+            d2g_freqs = {f for p, fs in s.bbs_callers.get(call, {}).get("port_freqs", {}).items()
+                         if PORT_MODES.get(p) == MODE_DATA2G for f in fs}
+            db_modes |= resolve_modes(db_modes, db_freqs - d2g_freqs) & VARA_FAMILY
         if call not in s.bbs_callers:
             s.bbs_callers[call] = {
                 "connects": row["connects"], "grid": row["grid"] or "",
-                "modes": set((row["modes"] or "").split(",")) - {""},
+                "modes": db_modes,
                 "freqs": db_freqs, "access": db_access
             }
         else:
             e = s.bbs_callers[call]
             e["connects"] = max(e["connects"], row["connects"])
-            e["modes"].update((row["modes"] or "").split(",")); e["modes"].discard("")
+            e["modes"].update(db_modes)
             if not e.get("grid") and row["grid"]: e["grid"] = row["grid"]
             e.setdefault("freqs", set()).update(db_freqs)
             e.setdefault("access", set()).update(db_access)
@@ -4287,6 +4608,16 @@ def db_load(conn, s: Stats):
             "attempts": row["attempts"], "successes": row["successes"],
             "modes": list((row["modes"] or "").split(","))
         })
+
+    # Per-day, per-mode connect counts. A (caller, day) the logs just covered
+    # is authoritative — skip the stored rows for it, since the same sessions
+    # may have been filed under a different mode name by an earlier run (a
+    # bare "VARA" before Data2G was recognised). Days whose logs are gone are
+    # taken from the DB as they are.
+    covered = {(k[0], k[1]) for k in s.mode_connects}
+    for row in c.execute("SELECT call, iso, mode, n FROM mode_connects"):
+        if (row["call"], row["iso"]) not in covered:
+            s.mode_connects[(row["call"], row["iso"], row["mode"])] = row["n"]
 
     seen = {(cd["iso"],cd["dt"]) for cd in s.crash_dates}
     for row in c.execute("SELECT * FROM crashes"):
@@ -4382,6 +4713,14 @@ def db_save(conn, s: Stats):
                            modes=CASE WHEN excluded.modes!='' THEN excluded.modes ELSE modes END""",
                       (peer, iso, pv["attempts"], pv["successes"], ",".join(pv.get("modes",[]))))
 
+    # Replace each (caller, day)'s mode counts as a set, so a day re-parsed
+    # with better mode names doesn't leave the old names' counts behind.
+    for call, iso in {(k[0], k[1]) for k in s.mode_connects}:
+        c.execute("DELETE FROM mode_connects WHERE call=? AND iso=?", (call, iso))
+    for (call, iso, mode), n in s.mode_connects.items():
+        c.execute("INSERT INTO mode_connects(call,iso,mode,n) VALUES(?,?,?,?)",
+                  (call, iso, mode, n))
+
     for cd in s.crash_dates:
         c.execute("INSERT OR IGNORE INTO crashes(iso,dt,startup) VALUES(?,?,?)",
                   (cd["iso"], cd["dt"], 1 if cd.get("startup") else 0))
@@ -4422,6 +4761,7 @@ def main():
     # below (that default reads HOME_CALL/OP_CALL), and before argparse
     # builds its --logdir/--out defaults from LOG_DIR/OUT_FILE.
     global LOG_DIR, OUT_FILE, HOME_CALL, HOME_GRID, HOME_LAT, HOME_LNG, OP_CALL, LOCATION
+    global PORT_MODES, MESH_USER_RE
     if cfg.has_section("station"):
         st = cfg["station"]
         HOME_CALL = st.get("home_call", fallback=HOME_CALL).upper()
@@ -4509,12 +4849,40 @@ def main():
     for k, v in files.items():
         print(f"  {k:10s}: {len(v)} file(s)")
 
+    # Which modem sits on which BPQ port — read from bpq32.cfg (one level above
+    # the log directory), with [modes] port_N = Name overrides. This is what
+    # lets a Data2G or soundmodem session be told apart from VARA / AX.25.
+    bpq_cfg = (cfg.get("modes", "bpq_cfg", fallback="").strip()
+               or str(Path(args.logdir).parent / "bpq32.cfg"))
+    PORT_MODES = load_port_modes(bpq_cfg)
+    if cfg.has_section("modes"):
+        for key, val in cfg["modes"].items():
+            pm = re.fullmatch(r"port_(\d+)", key)
+            if pm and val.strip():
+                PORT_MODES[int(pm.group(1))] = val.strip()
+                if val.strip() not in ("AX.25", "TELNET", "NETROM", "VARA"):
+                    PORT_SPECIFIC_MODES.add(val.strip())
+        # Telnet login names the mesh bridge uses (default: any name containing "mesh")
+        mesh_users = [u.strip() for u in
+                      cfg.get("modes", "mesh_users", fallback="").split(",") if u.strip()]
+        if mesh_users:
+            MESH_USER_RE = re.compile(
+                "^(?:" + "|".join(re.escape(u) for u in mesh_users) + ")$", re.IGNORECASE)
+    print("  port modes: " + (", ".join(f"{p}={m}" for p, m in sorted(PORT_MODES.items()))
+                              or "none found"))
+
     s = Stats()
     print("\nParsing...")
     parse_debug(files["debug"], s)
     parse_cms_access(files["cms"], s)
-    parse_connect_log(files["connect"], s)
+    mesh_logins = parse_telnet_log(files["telnet"])
+    print(f"  mesh logins: {sum(len(v) for v in mesh_logins.values())}")
+    vara_sessions = load_vara_sessions(bpq_cfg)
+    for _p, _v in sorted(vara_sessions.items()):
+        print(f"  VARA log, port {_p}: {_v['log']} ({_v['start']:%Y-%m-%d} to {_v['end']:%Y-%m-%d})")
+    parse_connect_log(files["connect"], s, mesh_logins, vara_sessions)
     parse_bbs_log(files["bbs"], s)
+    apply_port_modes(s)
 
     # Load history DB — adds data from log files that no longer exist on disk
     print("\nLoading history database...")
