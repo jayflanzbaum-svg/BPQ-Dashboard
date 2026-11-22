@@ -60,6 +60,7 @@ QRZ_THROTTLE  = 0.5   # seconds between requests
 MODE_SOUNDMODEM = "SoundModem"
 MODE_DATA2G     = "Data2G"
 MODE_MESH       = "Mesh"
+MODE_UNKNOWN    = "Unknown"   # connects from before per-day modes were recorded
 
 # Modes a port number can pin down more precisely than the ConnectLog can.
 PORT_SPECIFIC_MODES = {"VARA HF", "VARA FM", MODE_DATA2G, MODE_SOUNDMODEM}
@@ -77,6 +78,7 @@ MODE_TAG_CLS = {
 MODE_COLORS = {
     "VARA HF": "#1a9e5c", "VARA FM": "#f97316", "NETROM": "#1f6feb", "AX.25": "#e3b341",
     MODE_SOUNDMODEM: "#0d9488", MODE_DATA2G: "#e11d48", MODE_MESH: "#0891b2",
+    MODE_UNKNOWN: "#94a3b8",
 }
 
 
@@ -1165,29 +1167,23 @@ def caller_daily_modes(s, call: str, cv: dict) -> dict:
         day[m] = day.get(m, 0) + n
     return out
 
-def caller_mode_counts(s, call: str, cv: dict) -> tuple:
-    """(exact, estimated) per-mode connect counts for one caller, for the
-    "Inbound connects by mode" bars. Exact for every day s.mode_connects
-    covers (logs + the per-day DB table). Connects with no per-mode record —
-    the history from before this was tracked, only in the caller's total — go
-    to the caller's older modes (not Data2G/Mesh/SoundModem, which are too new
-    to have any), split evenly: approximate, and only for callers who used more
-    than one."""
+def caller_mode_counts(s, call: str, cv: dict) -> dict:
+    """One caller's inbound connects split by the mode each came in on, for the
+    "Inbound connects by mode" bars. Exact for every day s.mode_connects covers
+    (logs + the per-day DB table). Connects with no per-mode record — history
+    from before per-day modes were tracked, only in the caller's total — are
+    returned under MODE_UNKNOWN rather than guessed."""
     modes = resolve_modes(cv.get("modes", set()), cv.get("freqs", ()))
     counts: dict = {}
-    est: dict = {}
     for (c, _iso, m), n in s.mode_connects.items():
         if c != call:
             continue
         m = _resolve_logged_mode(m, modes, cv.get("freqs", ()))
         counts[m] = counts.get(m, 0) + n
     rest = cv.get("connects", 0) - sum(counts.values())
-    if rest > 0 and modes:
-        older = sorted(m for m in modes if m not in (MODE_DATA2G, MODE_MESH, MODE_SOUNDMODEM)) \
-                or sorted(modes)
-        for i, m in enumerate(older):
-            est[m] = est.get(m, 0) + rest // len(older) + (1 if i < rest % len(older) else 0)
-    return counts, est
+    if rest > 0:
+        counts[MODE_UNKNOWN] = rest
+    return counts
 
 
 def mode_tags(modes: set, freqs=()) -> str:
@@ -1348,35 +1344,24 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
         )
 
     # mode bars — each connect counted once, under the mode it came in on
-    mc: dict = {}      # exact: from per-day mode records
-    mc_est: dict = {}  # estimated: connects from before per-mode tracking
+    mc: dict = {}
     for call, cv in s.bbs_callers.items():
-        _ex, _es = caller_mode_counts(s, call, cv)
-        for m, n in _ex.items():
+        for m, n in caller_mode_counts(s, call, cv).items():
             mc[m] = mc.get(m, 0) + n
-        for m, n in _es.items():
-            mc_est[m] = mc_est.get(m, 0) + n
-    mc_tot = {m: mc.get(m, 0) + mc_est.get(m, 0) for m in set(mc) | set(mc_est)}
-    max_mc = max(mc_tot.values()) if mc_tot else 1
+    max_mc = max(mc.values()) if mc else 1
     mode_bars_parts = []
-    for m, cnt in sorted(mc_tot.items(), key=lambda x: x[1], reverse=True):
+    # Unknown always last, whatever its size
+    for m, cnt in sorted(mc.items(), key=lambda x: (x[0] == MODE_UNKNOWN, -x[1])):
         col = MODE_COLORS.get(m, "#8957e5")
-        ex, es = mc.get(m, 0), mc_est.get(m, 0)
-        tip = (f"{ex} counted from per-day logs + {es} estimated from older history"
-               if es else f"{ex} counted from per-day logs")
         mode_bars_parts.append(
-            f"<div class='br' title='{tip}'><div class='bl'>{m}</div>"
-            f"<div class='bt' style='display:flex'>"
-            f"<div class='bf' style='width:{pct(ex,max_mc)}%;background:{col};border-radius:4px 0 0 4px'></div>"
-            f"<div class='bf' style='width:{pct(es,max_mc)}%;background:{col};opacity:.35'></div></div>"
+            f"<div class='br'><div class='bl'>{m}</div>"
+            f"<div class='bt'><div class='bf' style='width:{pct(cnt,max_mc)}%;background:{col}'></div></div>"
             f"<div class='bc'>{cnt}</div></div>"
         )
     mode_bars = "".join(mode_bars_parts)
-    mode_est_total = sum(mc_est.values())
-    mode_note_all = (f"Solid = counted per connect from the logs (since the per-day record began); "
-                     f"faded = {mode_est_total} older connects whose mode wasn't recorded, "
-                     f"estimated from each caller's known modes."
-                     if mode_est_total else "")
+    mode_note_all = (f"Unknown = {mc[MODE_UNKNOWN]} connects from before per-day modes were recorded "
+                     f"(the ConnectLogs on disk only go back about two weeks); their mode can't be recovered."
+                     if mc.get(MODE_UNKNOWN) else "")
 
     # Split bbs_callers into: interactive users (humans) vs inbound forwarders (peer BBSs)
     interactive_callers = {k:v for k,v in s.bbs_callers.items()
