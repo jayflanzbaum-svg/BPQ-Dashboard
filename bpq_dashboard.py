@@ -1139,6 +1139,32 @@ def resolve_modes(modes, freqs=()) -> set:
         modes.add("VARA")
     return modes
 
+def _resolve_logged_mode(m: str, modes: set, freqs=()) -> str:
+    """Turn one raw mode name from s.mode_connects into the name shown on the
+    dashboard, using the caller's resolved all-time mode set and frequencies
+    (see resolve_modes): bare "VARA" -> HF/FM from the frequencies; an "AX.25"
+    the ConnectLog wrote for a soundmodem-only caller -> SoundModem."""
+    if m == "VARA":
+        return next(iter(resolve_modes({"VARA"}, freqs)))
+    if m == "AX.25" and MODE_SOUNDMODEM in modes and "AX.25" not in modes:
+        return MODE_SOUNDMODEM
+    return m
+
+def caller_daily_modes(s, call: str, cv: dict) -> dict:
+    """{iso date: {mode: connects}} for one caller, modes already resolved —
+    the data behind the BBS table's date-range-aware Mode column. Only days
+    s.mode_connects covers appear; history from before per-mode tracking has no
+    day to hang on, so it is absent here."""
+    modes = resolve_modes(cv.get("modes", set()), cv.get("freqs", ()))
+    out: dict = {}
+    for (c, iso, m), n in s.mode_connects.items():
+        if c != call:
+            continue
+        m = _resolve_logged_mode(m, modes, cv.get("freqs", ()))
+        day = out.setdefault(iso, {})
+        day[m] = day.get(m, 0) + n
+    return out
+
 def caller_mode_counts(s, call: str, cv: dict) -> dict:
     """One caller's inbound connects split by the mode each came in on, for the
     "Inbound connects by mode" bars. Exact for every day s.mode_connects
@@ -1152,10 +1178,7 @@ def caller_mode_counts(s, call: str, cv: dict) -> dict:
     for (c, _iso, m), n in s.mode_connects.items():
         if c != call:
             continue
-        if m == "VARA":      # bare ConnectLog name: HF/FM from the frequencies, else stays "VARA"
-            m = next(iter(resolve_modes({"VARA"}, cv.get("freqs", ()))))
-        elif m == "AX.25" and MODE_SOUNDMODEM in modes and "AX.25" not in modes:
-            m = MODE_SOUNDMODEM      # a soundmodem session the ConnectLog called AX.25
+        m = _resolve_logged_mode(m, modes, cv.get("freqs", ()))
         counts[m] = counts.get(m, 0) + n
     rest = cv.get("connects", 0) - sum(counts.values())
     if rest > 0 and modes:
@@ -1637,6 +1660,11 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
     import json as _json
     events_json      = _json.dumps(events_list)
     peer_daily_json  = _json.dumps(s.forward_peers_daily)
+    # Per-caller per-day modes (resolved) for the BBS table's date-aware Mode column
+    bbs_mode_daily_json = _json.dumps({
+        _c: _d for _c, _cv in s.bbs_callers.items()
+        if (_d := caller_daily_modes(s, _c, _cv))
+    }, separators=(",", ":"))
 
     # map station data
     entries = [
@@ -2800,6 +2828,42 @@ const DAILY      = {daily_json};
 const EVENTS     = {events_json};
 const PEER_DAILY = {peer_daily_json};
 const GW_QRZ     = {gw_qrz_json};
+// BBS caller -> {{iso day: {{mode: connects}}}}, modes already resolved (VARA HF/FM, SoundModem...)
+const BBS_MODE_DAILY = {bbs_mode_daily_json};
+const MODE_CLS   = {json.dumps(MODE_TAG_CLS)};
+
+// ── BBS table Mode column: only the modes used inside the selected range ─────
+// All Data keeps the server-rendered all-time modes. In a range, show the modes
+// from per-day records in that range. A visible caller with no per-day record
+// in the range (history from before per-mode tracking, or activity known only
+// from the BBS log) can't be placed, so it keeps its all-time modes, dimmed.
+const _bbsModeOrig = new Map();
+function renderBbsModes(from, to, showAll) {{
+  document.querySelectorAll('#bbs-tbody tr').forEach(tr=>{{
+    const cell=tr.cells[5];
+    if(!cell) return;
+    if(!_bbsModeOrig.has(tr)) _bbsModeOrig.set(tr, {{html:cell.innerHTML, v:cell.dataset.v}});
+    const o=_bbsModeOrig.get(tr);
+    let html=o.html, v=o.v, est=false;
+    if(!showAll){{
+      const ms=new Set();
+      for(const [d,mm] of Object.entries(BBS_MODE_DAILY[tr.dataset.call]||{{}})){{
+        if(d>=from&&d<=to) Object.keys(mm).forEach(m=>ms.add(m));
+      }}
+      if(ms.size){{
+        const sorted=[...ms].sort();
+        html=sorted.map(m=>`<span class='tag ${{MODE_CLS[m]||'tw'}}'>${{m}}</span>`).join(' ');
+        v=sorted.join(' ');
+      }} else if(o.html.trim()){{
+        est=true;
+      }}
+    }}
+    cell.innerHTML=html;
+    cell.dataset.v=v;
+    cell.style.opacity=est?'.55':'';
+    cell.title=est?'Mode for this period was not recorded - all-time modes shown':'';
+  }});
+}}
 
 // ── Peer bar renderer ─────────────────────────────────────────────────────────
 function renderPeers(from, to, showAll) {{
@@ -3094,6 +3158,8 @@ function filterByRange(from, to, showAll) {{
     const dates=(tr.dataset.dates||'').split(',').filter(Boolean);
     tr.style.display=(showAll||dates.length===0||dates.some(d=>d>=from&&d<=to))?'':'none';
   }});
+
+  renderBbsModes(from, to, showAll);
 
   // 3. Filter gateway rows
   document.querySelectorAll('#gw-tbody tr').forEach(tr=>{{
