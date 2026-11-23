@@ -46,3 +46,7 @@ bpq_restart.log.*
 bpq_restart_launcher.log
 .claude/
 dashboard_server.log.*
+
+# Live console runtime log
+live_console.log
+live_console.log.*
