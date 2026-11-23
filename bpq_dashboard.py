@@ -332,6 +332,12 @@ class Stats:
         # day. Feeds "Inbound connects by mode"; kept per day so the DB can
         # refresh days still in the logs and keep days whose logs are gone.
         self.mode_connects = defaultdict(int)
+        # (UTC "YYYY-MM-DD HH:MM:SS", session label as logged) -> one inbound
+        # connect: mode, what it reached, and - when the BBS log has the
+        # session - port, frequency, length and messages. Drives the click-
+        # through list under "Inbound connects by mode"; persisted per connect
+        # in the DB (connect_events) because the logs rotate away.
+        self.connect_events = {}
 
     def record_grid(self, call: str, grid: str):
         base = strip_ssid(call)
@@ -737,12 +743,76 @@ def apply_port_modes(s: Stats):
             cv["modes"].discard("AX.25")
 
 
-def parse_connect_log(files, s: Stats, mesh_logins=None, vara_sessions=None):
+def parse_bbs_sessions(files) -> list:
+    """Inbound sessions from the BBS log, for the per-connect detail: when each
+    started (UTC), its BPQ port and frequency, how long it lasted, and how many
+    messages were proposed each way. A session runs from "Incoming Connect from"
+    to "<label> Disconnected". Sessions still open at the end of a file keep
+    end=None. Returns a list of dicts."""
+    line_re = re.compile(r"^(\d{6})\s+(\d{2}:\d{2}:\d{2})\s+([|<>?])(\S+)\s+(.*)")
+    in_re   = re.compile(r"Incoming Connect from (\S+)(?:\s+on Port (\d+))?(?:.*?\bFreq (\d+))?")
+    out = []
+    for fp in files:
+        open_s = {}   # session label -> dict
+        for raw in read_file(fp):
+            m = line_re.match(raw)
+            if not m:
+                continue
+            d6, hms, kind, label, rest = m.groups()
+            try:
+                when = datetime.strptime("20" + d6 + " " + hms, "%Y%m%d %H:%M:%S")
+            except ValueError:
+                continue
+            if kind == "|":
+                im = in_re.match(rest)
+                if im:
+                    sess = {"start": when, "end": None, "label": label,
+                            "base": strip_ssid(im.group(1)),
+                            "port": int(im.group(2)) if im.group(2) else None,
+                            "freq": int(im.group(3)) if im.group(3) and int(im.group(3)) else None,
+                            "rx": 0, "tx": 0, "rej": 0, "used": False}
+                    open_s[label] = sess
+                    out.append(sess)
+                elif label in open_s and rest.strip() == f"{label} Disconnected":
+                    open_s.pop(label)["end"] = when
+                continue
+            sess = open_s.get(label)
+            if not sess:
+                continue
+            if kind == "<" and re.match(r"F[AC] ", rest):
+                sess["rx"] += 1
+            elif kind == ">" and re.match(r"F[AC] ", rest):
+                sess["tx"] += 1
+            elif kind == "?" and rest.startswith("Message Rejected"):
+                sess["rej"] += 1
+    return out
+
+
+def _take_bbs_session(by_base: dict, call: str, when: datetime):
+    """The not-yet-used BBS-log session for this caller that started within 5 s
+    of a ConnectLog connect (both UTC), nearest first, or None."""
+    best = None
+    for sess in by_base.get(strip_ssid(call), ()):
+        if sess["used"]:
+            continue
+        gap = abs((sess["start"] - when).total_seconds())
+        if gap <= 5 and (best is None or gap < best[0]):
+            best = (gap, sess)
+    if best:
+        best[1]["used"] = True
+        return best[1]
+    return None
+
+
+def parse_connect_log(files, s: Stats, mesh_logins=None, vara_sessions=None, bbs_sessions=None):
     re_conn = re.compile(
         r"^(\d{2}:\d{2}:\d{2})\s+Call from\s+(\S+)(?:\s+at Node \S+)?\s+to\s+(\S+)\s+Mode\s+(.+)"
     )
     mesh_logins = mesh_logins or {}
     vara_sessions = vara_sessions or {}
+    sessions_by_base: dict = {}
+    for _sess in (bbs_sessions or ()):
+        sessions_by_base.setdefault(_sess["base"], []).append(_sess)
     # Gateway ports — connects here are Winlink RMS users
     GATEWAY_PORTS = {f"{HOME_CALL}-10", f"{HOME_CALL}-11"}
 
@@ -755,6 +825,7 @@ def parse_connect_log(files, s: Stats, mesh_logins=None, vara_sessions=None):
                 call = strip_ssid(cm.group(2))
                 dest = cm.group(3)
                 mode = cm.group(4).strip()   # the DRIVER: "VARA", "AX.25", "TELNET", "NETROM"
+                _port = None                 # BPQ port, when something in the logs names it
                 if mode.upper() == "UZ7HO":
                     mode = MODE_SOUNDMODEM
                     s.uz7ho_in_connectlog = True
@@ -799,6 +870,19 @@ def parse_connect_log(files, s: Stats, mesh_logins=None, vara_sessions=None):
                         s.gateway_users[base].setdefault("modes", set()).add(mode)
                     s.record_active(call, local_date)
                     continue
+                # Match this connect to its BBS-log session (port, freq, length,
+                # messages). If the VARA programs' logs couldn't place a "VARA"
+                # session (they stop short of the newest minutes), the BBS log's
+                # port number still pins the modem — a Data2G session otherwise
+                # lands in VARA HF.
+                try:
+                    _utc = datetime.strptime("20" + file_date + " " + cm.group(1), "%Y%m%d %H:%M:%S")
+                except ValueError:
+                    _utc = None
+                _bs = _take_bbs_session(sessions_by_base, cm.group(2), _utc) if _utc else None
+                if (_bs and _bs["port"] in PORT_MODES and mode == "VARA"
+                        and PORT_MODES[_bs["port"]] in PORT_SPECIFIC_MODES):
+                    mode = PORT_MODES[_bs["port"]]
                 s.inbound_total += 1
                 s.daily[local_date]["inbound"] += 1
                 s.daily[local_date]["unique"].add(call)
@@ -813,6 +897,19 @@ def parse_connect_log(files, s: Stats, mesh_logins=None, vara_sessions=None):
                     _miso = ""
                 if _miso:
                     s.mode_connects[(call, _miso, mode)] += 1
+                    if _utc:
+                        _port_n = (_bs["port"] if _bs and _bs["port"] is not None else _port)
+                        s.connect_events[(_utc.strftime("%Y-%m-%d %H:%M:%S"), cm.group(2))] = {
+                            "mode": mode,
+                            "dest": "node" if dest == f"{HOME_CALL}-8" else "bbs",
+                            "port": _port_n,
+                            "freq": _bs["freq"] if _bs else None,
+                            "secs": (int((_bs["end"] - _bs["start"]).total_seconds())
+                                     if _bs and _bs["end"] else None),
+                            "rx": _bs["rx"] if _bs else None,
+                            "tx": _bs["tx"] if _bs else None,
+                            "rej": _bs["rej"] if _bs else None,
+                        }
                 # Node port (-8) = node user (apps, NODES, onward connects);
                 # anything else (-1 BBS appl, NETROM to -1) = straight to the BBS.
                 # A node caller who then types BBS also gets "bbs" from
@@ -1353,8 +1450,10 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
     # Unknown always last, whatever its size
     for m, cnt in sorted(mc.items(), key=lambda x: (x[0] == MODE_UNKNOWN, -x[1])):
         col = MODE_COLORS.get(m, "#8957e5")
+        _click = ("" if m == MODE_UNKNOWN else
+                  f" mode-click' data-mode='{m}' onclick=\"showModeDetail(this.dataset.mode)\" title='Click for the list of connects")
         mode_bars_parts.append(
-            f"<div class='br'><div class='bl'>{m}</div>"
+            f"<div class='br{_click}'><div class='bl'>{m}</div>"
             f"<div class='bt'><div class='bf' style='width:{pct(cnt,max_mc)}%;background:{col}'></div></div>"
             f"<div class='bc'>{cnt}</div></div>"
         )
@@ -1666,6 +1765,28 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
         _c: _d for _c, _cv in s.bbs_callers.items()
         if (_d := caller_daily_modes(s, _c, _cv))
     }, separators=(",", ":"))
+    # One row per inbound connect, newest data first in the page: local date,
+    # local time, session, resolved mode, node/BBS, port, freq Hz, secs, rx, tx, rej
+    # (0 / -1 = not known). Powers the click-through under the mode bars.
+    _ev_rows = []
+    for (_utc, _label), _ev in sorted(s.connect_events.items()):
+        try:
+            _loc = datetime.strptime(_utc, "%Y-%m-%d %H:%M:%S").replace(
+                tzinfo=timezone.utc).astimezone()
+        except ValueError:
+            continue
+        _cv = s.bbs_callers.get(strip_ssid(_label), {})
+        _m = _resolve_logged_mode(_ev["mode"], resolve_modes(_cv.get("modes", set()), _cv.get("freqs", ())),
+                                  _cv.get("freqs", ()))
+        _ev_rows.append([_loc.strftime("%Y-%m-%d"), _loc.strftime("%H:%M:%S"), _label, _m,
+                         "N" if _ev["dest"] == "node" else "B",
+                         _ev["port"] or 0, _ev["freq"] or 0,
+                         -1 if _ev["secs"] is None else _ev["secs"],
+                         -1 if _ev["rx"] is None else _ev["rx"],
+                         -1 if _ev["tx"] is None else _ev["tx"],
+                         -1 if _ev["rej"] is None else _ev["rej"]])
+    connect_events_json = _json.dumps(_ev_rows, separators=(",", ":"))
+    port_modes_json = _json.dumps({str(k): v for k, v in PORT_MODES.items()})
 
     # map station data
     entries = [
@@ -2336,6 +2457,14 @@ body.dark .cs{{background:rgba(45,212,191,.1);color:#2dd4bf;border-color:rgba(45
 
 /* ── bar charts ── */
 .br{{display:flex;align-items:center;gap:10px;margin:7px 0}}
+.mode-click{{cursor:pointer;border-radius:6px;padding:2px 4px;margin-left:-4px;margin-right:-4px}}
+.mode-click:hover,.mode-click.sel{{background:rgba(139,92,246,.10)}}
+#mode-detail{{margin-top:12px;border:1px solid #e2e8f0;border-radius:8px;padding:10px 12px;font-size:.78rem}}
+body.dark #mode-detail{{border-color:#334155}}
+#mode-detail table{{width:100%;border-collapse:collapse}}
+#mode-detail th{{text-align:left;font-size:.68rem;text-transform:uppercase;letter-spacing:.04em;color:#94a3b8;padding:3px 6px;position:sticky;top:0;background:inherit}}
+#mode-detail td{{padding:3px 6px;border-top:1px solid rgba(148,163,184,.2);white-space:nowrap}}
+#mode-detail .md-scroll{{max-height:340px;overflow:auto;margin-top:6px}}
 .bl{{min-width:86px;font-size:.8rem;font-weight:500;color:#475569;flex-shrink:0}}
 body.dark .bl{{color:#94a3b8}}
 .bc{{min-width:30px;text-align:right;font-size:.8rem;font-weight:700;font-family:'JetBrains Mono',monospace;color:#0f172a;flex-shrink:0}}
@@ -2601,6 +2730,7 @@ body.dark #wlc-text,body.dark #em-input{{background:#0f172a;border-color:#334155
       <div class="sl">Inbound connects by mode</div>
       <div id="mode-bars">{mode_bars}</div>
       <div id="mode-note" style="font-size:.72rem;color:#94a3b8;margin-top:6px">{mode_note_all}</div>
+      <div id="mode-detail" style="display:none"></div>
     </div>
   </div>
   <div class="card">
@@ -2834,6 +2964,66 @@ const GW_QRZ     = {gw_qrz_json};
 const BBS_MODE_DAILY = {bbs_mode_daily_json};
 const MODE_CLS   = {json.dumps(MODE_TAG_CLS)};
 const MODE_COL   = {json.dumps(MODE_COLORS)};
+// One row per inbound connect: [date, time, session, mode, N|B, port, freqHz, secs, rx, tx, rej]  (0 / -1 = unknown)
+const CONNECT_EVENTS = {connect_events_json};
+const PORT_MODES_JS  = {port_modes_json};
+
+// ── Click a mode bar -> the connects behind it (in the selected date range) ──
+let _modeSel=null;
+function showModeDetail(m) {{
+  _modeSel=(_modeSel===m)?null:m;   // click again to close
+  renderModeDetail();
+}}
+function _fmtDur(sec) {{
+  if(sec<0) return '—';
+  if(sec<60) return sec+'s';
+  const mn=Math.floor(sec/60), s=sec%60;
+  return mn<60 ? mn+'m '+String(s).padStart(2,'0')+'s' : Math.floor(mn/60)+'h '+String(mn%60).padStart(2,'0')+'m';
+}}
+function _band(hz) {{
+  if(!hz) return '—';
+  const mhz=hz/1e6, B=[[1.8,2,'160m'],[3.5,4,'80m'],[5.3,5.5,'60m'],[7,7.3,'40m'],[10.1,10.15,'30m'],[14,14.35,'20m'],[18.06,18.17,'17m'],[21,21.45,'15m'],[24.89,24.99,'12m'],[28,29.7,'10m'],[50,54,'6m'],[144,148,'2m'],[222,225,'1.25m'],[420,450,'70cm']];
+  const b=B.find(x=>mhz>=x[0]&&mhz<=x[1]);
+  return (b?b[2]+' · ':'')+mhz.toFixed(4)+' MHz';
+}}
+function renderModeDetail() {{
+  const box=document.getElementById('mode-detail');
+  if(!box) return;
+  document.querySelectorAll('#mode-bars .br').forEach(b=>b.classList.toggle('sel', b.dataset.mode===_modeSel));
+  if(!_modeSel){{ box.style.display='none'; box.innerHTML=''; return; }}
+  const rows=CONNECT_EVENTS.filter(e=>e[3]===_modeSel&&(_dfAll||(e[0]>=_dfFrom&&e[0]<=_dfTo)));
+  rows.sort((a,b)=>(b[0]+b[1]).localeCompare(a[0]+a[1]));
+  const callers=new Set(rows.map(e=>e[2].split('-')[0]));
+  let counted=0;   // what the bar says: per-day records in range, which can include days with no per-connect detail
+  for(const days of Object.values(BBS_MODE_DAILY)) for(const [d,mm] of Object.entries(days)) if((_dfAll||(d>=_dfFrom&&d<=_dfTo))&&mm[_modeSel]) counted+=mm[_modeSel];
+  let secs=0, rx=0, tx=0, withDur=0;
+  rows.forEach(e=>{{ if(e[7]>=0){{secs+=e[7];withDur++;}} if(e[8]>0) rx+=e[8]; if(e[9]>0) tx+=e[9]; }});
+  const loc={{}};
+  document.querySelectorAll('#bbs-tbody tr').forEach(tr=>{{ loc[tr.dataset.call]=[(tr.cells[3]?.textContent||'').trim(), (tr.cells[4]?.textContent||'').trim()]; }});
+  const col=MODE_COL[_modeSel]||'#8957e5';
+  const CAP=500, shown=rows.slice(0,CAP);
+  const body=shown.map(e=>{{
+    const base=e[2].split('-')[0], l=loc[e[2]]||loc[base]||['',''];
+    const where=[l[0]&&l[0]!=='—'?l[0]:'', l[1]&&l[1]!=='—'?l[1]:''].filter(Boolean).join(' · ');
+    const msgs=(e[8]<0&&e[9]<0)?'—':`${{Math.max(e[8],0)}} in / ${{Math.max(e[9],0)}} out`+(e[10]>0?` (${{e[10]}} rejected)`:'');
+    const port=e[5]?`${{e[5]}}${{PORT_MODES_JS[e[5]]?' ('+PORT_MODES_JS[e[5]]+')':''}}`:'—';
+    return `<tr><td>${{e[0]}} ${{e[1]}}</td><td><b>${{e[2]}}</b></td><td style='color:#94a3b8;white-space:normal'>${{where||'—'}}</td>`+
+           `<td>${{e[4]==='N'?'Node':'BBS'}}</td><td>${{port}}</td><td>${{_band(e[6])}}</td><td>${{_fmtDur(e[7])}}</td><td>${{msgs}}</td></tr>`;
+  }}).join('');
+  const range=_dfAll?'all recorded data':(_dfFrom===_dfTo?_dfFrom:_dfFrom+' – '+_dfTo);
+  box.style.display='';
+  box.innerHTML=
+    `<div style='display:flex;justify-content:space-between;align-items:center;gap:8px'>`+
+    `<div><b style='color:${{col}}'>${{_modeSel}}</b> — ${{rows.length}} connect${{rows.length===1?'':'s'}} from ${{callers.size}} station${{callers.size===1?'':'s'}}, ${{range}}`+
+    `<div style='color:#94a3b8;font-size:.72rem;margin-top:2px'>${{withDur?_fmtDur(secs)+' connected across '+withDur+' timed sessions':'no session lengths recorded'}}`+
+    `${{(rx||tx)?` · ${{rx}} message${{rx===1?'':'s'}} in / ${{tx}} out`:''}}</div></div>`+
+    `<button onclick='showModeDetail(_modeSel)' style='border:none;background:none;cursor:pointer;font-size:1rem;color:#94a3b8' title='Close'>&times;</button></div>`+
+    (rows.length?`<div class='md-scroll'><table><tr><th>Local time</th><th>Station</th><th>Where</th><th>Reached</th><th>Port</th><th>Band / freq</th><th>Length</th><th>Messages</th></tr>${{body}}</table></div>`+
+      (rows.length>CAP?`<div style='color:#94a3b8;margin-top:4px'>Showing the newest ${{CAP}} of ${{rows.length}}.</div>`:'')
+      :`<div style='color:#94a3b8;margin-top:6px'>No connects with detail in this range.</div>`)+
+    (counted>rows.length?`<div style='color:#94a3b8;font-size:.72rem;margin-top:6px'>The bar counts ${{counted}}; ${{counted-rows.length}} of them are from days recorded as counts only, before per-connect detail was kept.</div>`:'')+
+    `<div style='color:#94a3b8;font-size:.7rem;margin-top:6px'>Port, band, length and messages come from the BBS log and exist only for sessions that reached the BBS; node-only sessions show time, station and mode.</div>`;
+}}
 
 // ── "Inbound connects by mode" bars: follow the date filter ──────────────────
 // All Data keeps the server-rendered bars (exact + estimated older history).
@@ -2844,7 +3034,7 @@ function renderModeBars(from, to, showAll) {{
   const box=document.getElementById('mode-bars'), note=document.getElementById('mode-note');
   if(!box) return;
   if(_modeBarsOrig===null){{ _modeBarsOrig=box.innerHTML; _modeNoteOrig=note?note.innerHTML:''; }}
-  if(showAll){{ box.innerHTML=_modeBarsOrig; if(note) note.innerHTML=_modeNoteOrig; return; }}
+  if(showAll){{ box.innerHTML=_modeBarsOrig; if(note) note.innerHTML=_modeNoteOrig; renderModeDetail(); return; }}
   const mc={{}}; let attributed=0, first='';
   for(const days of Object.values(BBS_MODE_DAILY)){{
     for(const [d,mm] of Object.entries(days)){{
@@ -2861,12 +3051,13 @@ function renderModeBars(from, to, showAll) {{
   const rows=Object.entries(mc).sort((a,b)=>b[1]-a[1]);
   const mx=rows.length?rows[0][1]:1;
   box.innerHTML=rows.length?rows.map(([m,n])=>
-    `<div class='br'><div class='bl'>${{m}}</div><div class='bt'><div class='bf' style='width:${{Math.round(100*n/mx)}}%;background:${{MODE_COL[m]||'#8957e5'}}'></div></div><div class='bc'>${{n}}</div></div>`
+    `<div class='br mode-click' data-mode='${{m}}' onclick="showModeDetail(this.dataset.mode)" title='Click for the list of connects'><div class='bl'>${{m}}</div><div class='bt'><div class='bf' style='width:${{Math.round(100*n/mx)}}%;background:${{MODE_COL[m]||'#8957e5'}}'></div></div><div class='bc'>${{n}}</div></div>`
   ).join(''):"<div style='color:#94a3b8;font-size:.8rem;padding:8px 0'>No inbound connects with a recorded mode in this date range.</div>";
   const missing=inbound-attributed;
   if(note) note.textContent=missing>0
     ? `${{missing}} of this range's ${{inbound}} inbound connects have no mode record, so they are not in the bars.`
     : (first&&from<first ? `Mode records begin ${{first}}; connects on earlier days are not broken down by mode.` : '');
+  renderModeDetail();
 }}
 
 // ── BBS table Mode column: only the modes used inside the selected range ─────
@@ -4608,6 +4799,10 @@ def db_open(script_dir: Path):
         CREATE TABLE IF NOT EXISTS mode_connects(
             call TEXT, iso TEXT, mode TEXT, n INTEGER DEFAULT 0,
             PRIMARY KEY(call,iso,mode));
+        CREATE TABLE IF NOT EXISTS connect_events(
+            utc TEXT, call TEXT, mode TEXT, dest TEXT, port INTEGER, freq INTEGER,
+            secs INTEGER, rx INTEGER, tx INTEGER, rej INTEGER,
+            PRIMARY KEY(utc,call));
         CREATE TABLE IF NOT EXISTS crashes(
             iso TEXT, dt TEXT, startup INTEGER DEFAULT 0, PRIMARY KEY(iso,dt));
         CREATE TABLE IF NOT EXISTS daily_msgs(
@@ -4718,6 +4913,12 @@ def db_load(conn, s: Stats):
     # may have been filed under a different mode name by an earlier run (a
     # bare "VARA" before Data2G was recognised). Days whose logs are gone are
     # taken from the DB as they are.
+    # Per-connect rows: the logs' own parse wins for a (time, session); the DB
+    # supplies connects whose logs have rotated away.
+    for row in c.execute("SELECT * FROM connect_events"):
+        s.connect_events.setdefault((row["utc"], row["call"]), {
+            k: row[k] for k in ("mode", "dest", "port", "freq", "secs", "rx", "tx", "rej")})
+
     covered = {(k[0], k[1]) for k in s.mode_connects}
     for row in c.execute("SELECT call, iso, mode, n FROM mode_connects"):
         if (row["call"], row["iso"]) not in covered:
@@ -4824,6 +5025,12 @@ def db_save(conn, s: Stats):
     for (call, iso, mode), n in s.mode_connects.items():
         c.execute("INSERT INTO mode_connects(call,iso,mode,n) VALUES(?,?,?,?)",
                   (call, iso, mode, n))
+
+    for (utc, label), ev in s.connect_events.items():
+        c.execute("""INSERT OR REPLACE INTO connect_events(utc,call,mode,dest,port,freq,secs,rx,tx,rej)
+                     VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                  (utc, label, ev["mode"], ev["dest"], ev["port"], ev["freq"],
+                   ev["secs"], ev["rx"], ev["tx"], ev["rej"]))
 
     for cd in s.crash_dates:
         c.execute("INSERT OR IGNORE INTO crashes(iso,dt,startup) VALUES(?,?,?)",
@@ -4984,7 +5191,8 @@ def main():
     vara_sessions = load_vara_sessions(bpq_cfg)
     for _p, _v in sorted(vara_sessions.items()):
         print(f"  VARA log, port {_p}: {_v['log']} ({_v['start']:%Y-%m-%d} to {_v['end']:%Y-%m-%d})")
-    parse_connect_log(files["connect"], s, mesh_logins, vara_sessions)
+    bbs_sessions = parse_bbs_sessions(files["bbs"])
+    parse_connect_log(files["connect"], s, mesh_logins, vara_sessions, bbs_sessions)
     parse_bbs_log(files["bbs"], s)
     apply_port_modes(s)
 
