@@ -1,0 +1,897 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>N4SFL-8 live console</title>
+<style>
+/* Light is the default. Dark follows the system setting ("auto") or the Theme
+   button, which cycles auto, light, dark and is remembered in this browser. */
+:root{
+  --bg:#eef1f5; --card:#ffffff; --card2:#f2f5f9; --line:#c9d2dd; --text:#101a26;
+  --muted:#4f5d6e; --rx:#0a5fc2; --tx:#c0302a; --ok:#14833a; --warn:#946200;
+  --err:#c0302a; --idle:#7c8898; --bar:#d8dfe8; --on-ok:#ffffff;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#070b11; --card:#0e1620; --card2:#152030; --line:#223245; --text:#e8eef6;
+    --muted:#8fa0b5; --rx:#4cc9f0; --tx:#ff8f87; --ok:#2ee36f; --warn:#ffb824;
+    --err:#ff5a5a; --idle:#617189; --bar:#1b2838; --on-ok:#04140a;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#070b11; --card:#0e1620; --card2:#152030; --line:#223245; --text:#e8eef6;
+  --muted:#8fa0b5; --rx:#4cc9f0; --tx:#ff8f87; --ok:#2ee36f; --warn:#ffb824;
+  --err:#ff5a5a; --idle:#617189; --bar:#1b2838; --on-ok:#04140a;
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--text);
+  font:17px/1.4 system-ui,"Segoe UI",Roboto,sans-serif;font-variant-numeric:tabular-nums}
+.mono{font-family:Consolas,ui-monospace,Menlo,monospace}
+/* The page fills the window: the middle column is split into two halves
+   (channels above, services below) and each box's log grows to use its half. */
+#wrap{padding:10px 14px 12px;min-height:100vh;display:flex;flex-direction:column}
+.shell{flex:1;display:grid;grid-template-columns:minmax(220px,12vw) minmax(0,1fr) minmax(220px,12vw);gap:12px;align-items:stretch;min-height:0}
+@media(max-width:1100px){.shell{grid-template-columns:minmax(0,1fr)}}
+main.col{display:flex;flex-direction:column;min-height:0}
+main.col .grid{flex:1 1 0;min-height:260px;grid-auto-rows:1fr}
+.stack .panel{padding:8px 10px}
+.col{min-width:0}
+.stack{display:flex;flex-direction:column;gap:12px}
+.sum{padding:6px 18px;border-radius:999px;font-weight:700;letter-spacing:.07em;font-size:15px;
+  border:2px solid var(--ok);color:var(--ok);background:var(--card);text-transform:uppercase}
+.sum.bad{border-color:var(--err);color:var(--err)}
+.hdr-mid{flex:1;display:flex;justify-content:center}
+header{display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:10px}
+h1{font-size:28px;font-weight:700;margin:0}
+h1 span{color:var(--muted);font-weight:400;font-size:20px;margin-left:10px}
+.clockbox{display:flex;align-items:baseline;gap:16px;flex-wrap:wrap}
+#clock{font-size:34px;font-weight:600;font-family:Consolas,ui-monospace,monospace}
+#utc{color:var(--muted);font-size:16px;font-family:Consolas,monospace}
+button{background:var(--card);color:var(--text);border:1px solid var(--line);border-radius:8px;
+  padding:6px 14px;font-size:15px;cursor:pointer}
+h2{font-size:14px;letter-spacing:.16em;text-transform:uppercase;color:var(--muted);font-weight:700;margin:2px 2px 10px;
+  display:flex;align-items:center;gap:10px}
+h2::after{content:"";flex:1;height:1px;background:var(--line)}
+.col h2:not(:first-child){margin-top:22px}
+
+.link{cursor:pointer}
+.link:hover{filter:brightness(1.18)}
+.go::after{content:" \2197";opacity:.55;font-size:.8em}
+
+.banner{border:1.5px solid var(--err);background:color-mix(in srgb,var(--err) 18%,var(--card));
+  border-radius:12px;padding:10px 14px;margin:8px 0;font-size:16px}
+
+/* generic panels with a state colour */
+.panel{border-radius:14px;border:2px solid var(--line);background:var(--card);padding:12px 14px;min-width:0;
+  display:flex;flex-direction:column;gap:8px}
+.panel.up{border-color:var(--ok)}
+.panel.live{border-color:var(--ok);animation:pulseok 1.3s ease-in-out infinite}
+@keyframes pulseok{0%,100%{box-shadow:0 0 0 2px color-mix(in srgb,var(--ok) 35%,transparent)}
+  50%{box-shadow:0 0 0 8px color-mix(in srgb,var(--ok) 60%,transparent)}}
+.panel.ring{border-color:var(--warn);animation:pulse 1.1s infinite}
+.panel.down{border-color:var(--err)}
+.panel.locked{border-color:var(--warn)}
+.panel.stopped{border-color:var(--err);animation:pulsered 1.1s ease-in-out infinite}
+@keyframes pulsered{0%,100%{box-shadow:0 0 0 2px color-mix(in srgb,var(--err) 35%,transparent)}
+  50%{box-shadow:0 0 0 8px color-mix(in srgb,var(--err) 60%,transparent)}}
+.badge.locked{background:var(--warn);color:#2b1d00}
+.badge.stopped{background:var(--err);color:var(--on-ok)}
+.lock{display:inline-flex;vertical-align:-3px;margin-left:8px}
+.lock.on{color:var(--warn)} .lock.off{color:var(--muted);opacity:.75}
+.people{display:inline-flex;align-items:center;gap:4px;color:var(--rx);vertical-align:-5px;margin-left:10px;font-size:15px;font-weight:700;cursor:pointer;background:none;border:1px solid transparent;border-radius:8px;padding:0 6px;font-family:inherit}
+.people:hover,.people.open{border-color:var(--rx)} .people.on{color:var(--ok)}
+.peoplewrap{position:relative;display:inline-block}
+.peoplewrap .people{margin-left:0}
+.peoplewrap.info{margin-left:8px}
+.infobtn{width:20px;height:20px;border-radius:50%;border:1.5px solid var(--muted);background:none;color:var(--muted);
+  font:italic 700 13px Georgia,serif;line-height:1;cursor:pointer;padding:0;vertical-align:2px}
+.infobtn:hover,.infobtn.open{color:var(--rx);border-color:var(--rx)}
+.meshdrop.node{min-width:270px;font-weight:400;font-size:13.5px;left:auto;right:auto;white-space:normal}
+.meshdrop.node .kv{display:flex;justify-content:space-between;gap:14px}
+.meshdrop.node .kv b{font-weight:600;text-align:right}
+.meshdrop.node h4{margin:6px 0 2px;font-size:12px;letter-spacing:.05em;text-transform:uppercase;color:var(--muted)}
+.meshdrop{position:absolute;top:100%;left:0;z-index:20;margin-top:4px;min-width:130px;background:var(--card);
+  border:1px solid var(--rx);border-radius:8px;padding:5px 10px;font-size:14px;font-weight:600;line-height:1.5;
+  white-space:nowrap;box-shadow:0 4px 14px rgba(0,0,0,.3);color:var(--text)}
+.env{display:inline-flex;align-items:center;gap:4px;color:var(--rx);vertical-align:-5px;margin-left:10px;font-size:15px;font-weight:700;cursor:pointer;background:none;border:1px solid transparent;border-radius:8px;padding:0 6px;font-family:inherit}
+.env:hover,.env.open{border-color:var(--rx)}
+.envwrap{margin-left:10px}.envwrap .env{margin-left:0}
+.meshdrop.menu{min-width:260px;padding:4px 0;white-space:normal;font-weight:400}
+.meshdrop.menu .item{cursor:pointer;padding:6px 14px;font-size:14.5px}
+.meshdrop.menu .item:hover{background:color-mix(in srgb,var(--rx) 18%,transparent)}
+.meshdrop.menu .item.armed{background:var(--err);color:var(--on-ok);font-weight:700}
+.meshdrop.menu .hint{padding:4px 14px 2px;white-space:normal}
+.fwd .row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:3px 0}
+.fwd .row+.row{border-top:1px solid var(--line)}
+.fwd button{padding:2px 12px;font-size:14px;border-color:var(--rx);color:var(--rx)}
+.fwd button.armed{background:var(--err);border-color:var(--err);color:var(--on-ok);font-weight:700}
+.fwd .hint{font-size:13px;color:var(--muted);margin-top:4px}
+.gwbtn{margin-left:10px;padding:1px 10px;font-size:13px;vertical-align:2px;font-weight:600}
+.gwbtn.on{background:var(--rx);border-color:var(--rx);color:#fff}
+.sub.inuse{color:var(--text);font-weight:700}
+.sub.dim{opacity:.8}
+.stopmsg{font-size:17px;font-weight:700;color:var(--err);letter-spacing:.03em;text-transform:uppercase}
+.panel.plain{border-color:var(--line)}
+.panel.rxflash{box-shadow:0 0 0 3px color-mix(in srgb,var(--rx) 50%,transparent)}
+.panel.txflash{box-shadow:0 0 0 3px color-mix(in srgb,var(--tx) 50%,transparent)}
+@keyframes pulse{50%{box-shadow:0 0 0 7px color-mix(in srgb,var(--warn) 40%,transparent)}}
+.hd{display:flex;justify-content:space-between;align-items:center;gap:10px}
+.nm{font-weight:700;font-size:21px}
+.nm small{color:var(--muted);font-weight:400;font-size:15px;margin-left:8px}
+.badge{font-size:15px;font-weight:700;padding:3px 12px;border-radius:8px;white-space:nowrap;
+  background:var(--card2);color:var(--muted);letter-spacing:.03em}
+.badge.up,.badge.live{background:var(--ok);color:var(--on-ok)}
+.badge.ring{background:var(--warn);color:#2b1d00}
+.badge.down{background:var(--err);color:var(--on-ok)}
+.badge.rx{background:color-mix(in srgb,var(--rx) 30%,var(--card));color:var(--rx)}
+.badge.tx{background:color-mix(in srgb,var(--tx) 30%,var(--card));color:var(--tx)}
+.why{font-size:15px;color:var(--err);font-weight:600}
+.sub{font-size:15px;color:var(--muted)}
+.kv{display:flex;justify-content:space-between;font-size:15px;color:var(--muted);gap:10px}
+.kv b{font-weight:600;color:var(--text);text-align:right}
+
+/* radios */
+.freq{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
+.freq .f{font-size:32px;font-weight:700;font-family:Consolas,ui-monospace,monospace;line-height:1.05}
+.freq .u{font-size:14px;color:var(--muted)}
+.freq .m{font-size:18px;font-weight:700;margin-left:2px}
+.src{font-size:13px;color:var(--muted)} .src.radio{color:var(--ok)} .src.bpq{color:var(--err)}
+
+/* channel / service cards */
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px}
+.big{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap}
+.big .call{font-size:44px;font-weight:800;letter-spacing:.5px;font-family:Consolas,ui-monospace,monospace;line-height:1.05}
+.big .dir{color:var(--muted);font-size:17px} .big .el{margin-left:auto;font-size:30px;font-family:Consolas,monospace;font-weight:600}
+.meter{display:grid;grid-template-columns:78px 1fr 118px;gap:10px;align-items:center;font-size:16px;color:var(--muted)}
+.meter .v{text-align:right;color:var(--text);font-family:Consolas,monospace;font-size:20px;font-weight:600}
+.bar{height:18px;border-radius:9px;background:var(--bar);overflow:hidden}
+.bar>div{height:100%;border-radius:9px;transition:width .6s ease,background .6s}
+svg.spark{width:100%;height:54px;display:block;background:var(--card2);border-radius:10px}
+.feed{font:15px/1.55 Consolas,ui-monospace,monospace;color:var(--muted);border-top:1px solid var(--line);
+  padding-top:6px;margin-top:2px;flex:1 1 0;min-height:6.6em;overflow:hidden}
+.feed div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.feed .rx{color:var(--rx)} .feed .tx{color:var(--tx)} .feed .ok{color:var(--ok);font-weight:600}
+.feed .warn{color:var(--warn);font-weight:600} .feed .err{color:var(--err)}
+.feed .t{opacity:.8;margin-right:10px;color:var(--muted)}
+.last{font-size:15px;color:var(--muted)} .last b{color:var(--text);font-weight:600}
+
+/* apps */
+.app{gap:1px}
+.app .nm{font-size:16px}
+.app .sub{font-size:13px;line-height:1.25}
+.app .badge{font-size:13px;padding:1px 8px}
+.stack .nm{font-size:16px}
+.stack .badge{font-size:13px;padding:1px 8px}
+.stack .sub,.stack .src{font-size:12.5px}
+.feed.wrap div{white-space:normal;overflow-wrap:anywhere;margin-bottom:2px;line-height:1.35}
+
+h3{margin:0 0 6px;font-size:17px;font-weight:700}
+details.panel summary{cursor:pointer;font-weight:700;font-size:17px}
+details.panel[open] summary{margin-bottom:6px}
+.srow{font-size:14px;display:flex;justify-content:space-between;gap:10px;padding:1px 0;color:var(--muted)}
+.srow.bad{color:var(--err);font-weight:600}
+#toast{position:fixed;right:18px;bottom:18px;background:var(--card);border:2px solid var(--line);border-radius:10px;
+  padding:10px 16px;font-size:16px;opacity:0;transition:opacity .25s;pointer-events:none;max-width:420px}
+#toast.show{opacity:1} #toast.bad{border-color:var(--err)}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <header>
+    <h1 id="title">Live console</h1>
+    <div class="hdr-mid"><span id="sum" class="sum">Starting</span></div>
+    <div class="clockbox">
+      <span id="clock"></span><span id="utc"></span>
+      <button id="thm" type="button"></button>
+      <button id="snd" type="button"></button>
+    </div>
+  </header>
+  <div id="banners"></div>
+  <div class="shell">
+    <aside class="col">
+      <h2>Radios</h2>
+      <div id="radios" class="stack"></div>
+    </aside>
+    <main class="col">
+      <h2>Channels</h2>
+      <div id="cards" class="grid"></div>
+      <h2>Services</h2>
+      <div id="services" class="grid"></div>
+    </main>
+    <aside class="col">
+      <h2>Node applications</h2>
+      <div id="apps" class="stack"></div>
+      <h2>Node</h2>
+      <div class="panel plain"><div id="node"></div></div>
+      <h2>Data sources</h2>
+      <details class="panel plain"><summary>Show where each number comes from</summary><div id="sources"></div></details>
+    </aside>
+  </div>
+</div>
+<div id="toast"></div>
+<script>
+"use strict";
+var $ = function(id){ return document.getElementById(id); };
+var offset = 0, lastOk = Date.now(), lastState = null;
+var sig = {}, prevKind = {}, GO = {};
+var soundOn = false;
+try { soundOn = localStorage.getItem("lc-sound") === "1"; } catch (e) {}
+
+function el(tag, cls, text){
+  var e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined && text !== null) e.textContent = text;
+  return e;
+}
+function nowS(){ return Date.now() / 1000 - offset; }
+/* 12-hour local clock time, e.g. "12:51:07 am" */
+function clock12(t, withSec){
+  var d = new Date(t * 1000), h = d.getHours(), ap = h >= 12 ? "pm" : "am";
+  h = h % 12 || 12;
+  var mm = ("0" + d.getMinutes()).slice(-2), ss = ("0" + d.getSeconds()).slice(-2);
+  return h + ":" + mm + (withSec === false ? "" : ":" + ss) + " " + ap;
+}
+/* Time of day for today, with the date for anything earlier: "yesterday 9:23 pm", "Nov 12, 9:23 pm" */
+var MON = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+function stamp(t, withSec){
+  var d = new Date(t * 1000), n = new Date(nowS() * 1000);
+  var days = Math.round((new Date(n.getFullYear(), n.getMonth(), n.getDate()) -
+                         new Date(d.getFullYear(), d.getMonth(), d.getDate())) / 86400000);
+  var tm = clock12(t, withSec);
+  if (days <= 0) return tm;
+  if (days === 1) return "yesterday " + tm;
+  return MON[d.getMonth()] + " " + d.getDate() + ", " + tm;
+}
+function ago(t){
+  if (!t) return "never";
+  var s = Math.max(0, Math.round(nowS() - t));
+  if (s < 60) return s + " s ago";
+  if (s < 3600) return Math.floor(s / 60) + " min ago";
+  if (s < 86400) return Math.floor(s / 3600) + " h " + Math.floor(s % 3600 / 60) + " min ago";
+  return Math.floor(s / 86400) + " d ago";
+}
+function dur(sec){
+  sec = Math.max(0, Math.round(sec));
+  var m = Math.floor(sec / 60), s = sec % 60;
+  return (m < 10 ? "0" : "") + m + ":" + (s < 10 ? "0" : "") + s;
+}
+function bytes(n){
+  if (n === null || n === undefined) return "-";
+  return n < 10000 ? n + " B" : (n / 1024).toFixed(1) + " kB";
+}
+
+/* ---- toast + links (a name opens its window, or its page) ---- */
+var toastTimer = null;
+function toast(msg, bad){
+  var t = $("toast"); t.textContent = msg; t.className = "show" + (bad ? " bad" : "");
+  clearTimeout(toastTimer); toastTimer = setTimeout(function(){ t.className = ""; }, 3500);
+}
+function linkable(node, label){
+  var g = label && GO[label];
+  if (!g) return node;
+  node.classList.add("link");
+  node.title = g.kind === "url" ? "Open " + g.href : "Bring the " + label + " window to the front";
+  node.addEventListener("click", function(ev){
+    ev.stopPropagation();
+    if (g.kind === "url"){ window.open(g.href, "_blank", "noopener"); return; }
+    fetch("/api/focus", {method: "POST", headers: {"Content-Type": "application/json"},
+                         body: JSON.stringify({name: label})})
+      .then(function(r){ return r.json(); })
+      .then(function(j){ toast(j.ok ? label + ": " + j.msg : label + ": " + j.msg, !j.ok); })
+      .catch(function(){ toast("Could not reach the console server", true); });
+  });
+  return node;
+}
+
+/* ---- theme: auto (system), light or dark ---- */
+var themePref = "auto";
+try { themePref = localStorage.getItem("lc-theme") || "auto"; } catch (e) {}
+function applyTheme(){
+  if (themePref === "auto") document.documentElement.removeAttribute("data-theme");
+  else document.documentElement.setAttribute("data-theme", themePref);
+  $("thm").textContent = "Theme: " + themePref;
+  $("thm").title = "Cycles automatic (follows this computer), light, dark.";
+}
+$("thm").addEventListener("click", function(){
+  themePref = themePref === "auto" ? "light" : themePref === "light" ? "dark" : "auto";
+  try { localStorage.setItem("lc-theme", themePref); } catch (e) {}
+  applyTheme();
+});
+applyTheme();
+
+/* ---- one-line summary at the top: everything up, or what is down ---- */
+function renderSummary(st){
+  var down = [];
+  st.cards.forEach(function(c){ if (!c.up) down.push(c.name); });
+  st.radios.forEach(function(r){ if (r.state === "down" && down.indexOf(r.name) < 0) down.push(r.name); });
+  st.apps.forEach(function(a){ if (a.up === false) down.push(a.name); });
+  var live = [];
+  st.cards.forEach(function(c){ if (c.state === "connected" && c.kind !== "packet") live.push(c.name); });
+  var box = $("sum");
+  if (down.length){ box.className = "sum bad"; box.textContent = down.length + " down: " + down.join(", "); }
+  else { box.className = "sum"; box.textContent = live.length ? "All systems up · " + live.length + " live" : "All systems up"; }
+}
+
+/* ---- beep ---- */
+var actx = null;
+function beep(freq, ms){
+  if (!soundOn) return;
+  try {
+    actx = actx || new (window.AudioContext || window.webkitAudioContext)();
+    var o = actx.createOscillator(), g = actx.createGain();
+    o.frequency.value = freq; g.gain.value = 0.1;
+    o.connect(g); g.connect(actx.destination);
+    o.start(); o.stop(actx.currentTime + ms / 1000);
+  } catch (e) {}
+}
+function paintSound(){
+  $("snd").textContent = "Beep on calls: " + (soundOn ? "on" : "off");
+  $("snd").title = "Plays a tone in this browser when a call comes in (one beep) and when it connects (two beeps). " +
+    "Off by default. Your browser only allows sound after you have clicked on this page once.";
+}
+$("snd").addEventListener("click", function(){
+  soundOn = !soundOn;
+  try { localStorage.setItem("lc-sound", soundOn ? "1" : "0"); } catch (e) {}
+  paintSound(); beep(660, 140);
+});
+paintSound();
+
+/* ---- meters ---- */
+function meter(label, valueText, frac, color){
+  var m = el("div", "meter");
+  m.appendChild(el("span", "", label));
+  var bar = el("div", "bar"), fill = el("div");
+  fill.style.width = Math.round(Math.max(0, Math.min(1, frac)) * 100) + "%";
+  fill.style.background = color;
+  bar.appendChild(fill); m.appendChild(bar);
+  m.appendChild(el("span", "v", valueText));
+  return m;
+}
+function snColor(sn){ return sn < -5 ? "var(--err)" : sn < 3 ? "var(--warn)" : "var(--ok)"; }
+function spark(hist){
+  var W = 300, H = 54, NS = "http://www.w3.org/2000/svg";
+  var svg = document.createElementNS(NS, "svg");
+  svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+  svg.setAttribute("preserveAspectRatio", "none");
+  svg.setAttribute("class", "spark");
+  if (hist.length < 2) return svg;
+  var t0 = hist[0][0], t1 = hist[hist.length - 1][0], span = Math.max(30, t1 - t0);
+  function line(idx, lo, hi, color){
+    var pts = [];
+    for (var i = 0; i < hist.length; i++){
+      var v = hist[i][idx]; if (v === null || v === undefined) continue;
+      var x = (hist[i][0] - t0) / span * (W - 4) + 2;
+      var y = H - 4 - (Math.max(lo, Math.min(hi, v)) - lo) / (hi - lo) * (H - 8);
+      pts.push(x.toFixed(1) + "," + y.toFixed(1));
+    }
+    if (pts.length < 2) return;
+    var p = document.createElementNS(NS, "polyline");
+    p.setAttribute("points", pts.join(" ")); p.setAttribute("fill", "none");
+    p.setAttribute("stroke", color); p.setAttribute("stroke-width", "2");
+    p.setAttribute("vector-effect", "non-scaling-stroke");
+    svg.appendChild(p);
+  }
+  var maxRate = 100;
+  for (var i = 0; i < hist.length; i++) maxRate = Math.max(maxRate, hist[i][2] || 0);
+  line(2, 0, maxRate * 1.15, "var(--rx)");
+  line(1, -15, 20, "var(--warn)");
+  return svg;
+}
+
+/* ---- status of a panel: up / live / ring / down ---- */
+/* Padlock for a port the interlock has taken away (closed), or one that has just
+   been freed (crossed out and grey, shown for five minutes). */
+function lockIcon(c, now){
+  var freed = !c.interlocked && c.unlocked_t && now - c.unlocked_t < 300;
+  if (!c.interlocked && !freed) return null;
+  var NS = "http://www.w3.org/2000/svg", s = document.createElementNS(NS, "svg");
+  s.setAttribute("viewBox", "0 0 24 24"); s.setAttribute("width", "22"); s.setAttribute("height", "22");
+  function add(tag, attrs){
+    var e = document.createElementNS(NS, tag);
+    Object.keys(attrs).forEach(function(k){ e.setAttribute(k, attrs[k]); });
+    s.appendChild(e);
+  }
+  add("rect", {x: 5, y: 11, width: 14, height: 10, rx: 2, fill: "currentColor"});
+  add("path", {d: "M8 11V8a4 4 0 0 1 8 0v3", fill: "none", stroke: "currentColor", "stroke-width": 2.4});
+  if (freed){
+    add("line", {x1: 3, y1: 3, x2: 21, y2: 21, style: "stroke:var(--card);stroke-width:5.5;stroke-linecap:round"});
+    add("line", {x1: 3, y1: 3, x2: 21, y2: 21, style: "stroke:currentColor;stroke-width:2.4;stroke-linecap:round"});
+  }
+  var w = el("span", "lock " + (freed ? "off" : "on"));
+  w.title = freed ? "Interlock released " + ago(c.unlocked_t) + ": this port is free again"
+                  : "Interlocked: another HF port has the radio, so this one can't be used right now";
+  w.appendChild(s);
+  return w;
+}
+/* Person icon with a count of the MeshCore users active now; click for who. */
+var meshOpen = false;
+function peopleIcon(users){
+  var NS = "http://www.w3.org/2000/svg", s = document.createElementNS(NS, "svg");
+  s.setAttribute("viewBox", "0 0 24 24"); s.setAttribute("width", "22"); s.setAttribute("height", "22");
+  var c = document.createElementNS(NS, "circle");
+  [["cx", 12], ["cy", 8], ["r", 4], ["fill", "currentColor"]].forEach(function(a){ c.setAttribute(a[0], a[1]); });
+  var b = document.createElementNS(NS, "path");
+  b.setAttribute("d", "M4 21c0-4.4 3.6-7 8-7s8 2.6 8 7z"); b.setAttribute("fill", "currentColor");
+  s.appendChild(c); s.appendChild(b);
+  var w = el("button", "people" + (users.length ? " on" : "") + (meshOpen ? " open" : ""));
+  w.type = "button";
+  w.title = "MeshCore users active now (click to show who)";
+  w.appendChild(s); w.appendChild(el("span", "", String(users.length)));
+  var wrap = el("span", "peoplewrap"); wrap.appendChild(w);
+  if (meshOpen) wrap.appendChild(whoBox(users));
+  w.addEventListener("click", function(ev){
+    ev.stopPropagation(); ev.preventDefault();
+    meshOpen = !meshOpen; sig = {};
+    if (lastState) paint(lastState);
+  });
+  return wrap;
+}
+/* (i) icon on the MeshCore card: stats of the radio itself. */
+var meshInfoOpen = false, meshInfo = null;
+function loadMeshInfo(){
+  fetch("/api/mesh-node", {cache: "no-store"}).then(function(r){ return r.json(); }).then(function(d){
+    meshInfo = d;
+    if (meshInfoOpen){ sig = {}; if (lastState) paint(lastState); }
+  }).catch(function(e){ meshInfo = {ok: false, error: String(e)}; });
+}
+setInterval(function(){ if (meshInfoOpen) loadMeshInfo(); }, 10000);
+function infoIcon(){
+  var w = el("span", "peoplewrap info"), b = el("button", "infobtn" + (meshInfoOpen ? " open" : ""), "i");
+  b.type = "button"; b.title = "Stats for this radio";
+  b.addEventListener("click", function(ev){
+    ev.stopPropagation(); ev.preventDefault();
+    meshInfoOpen = !meshInfoOpen;
+    if (meshInfoOpen){ meshInfo = null; loadMeshInfo(); }
+    sig = {}; if (lastState) paint(lastState);
+  });
+  w.appendChild(b);
+  if (meshInfoOpen) w.appendChild(nodeBox());
+  return w;
+}
+function nodeBox(){
+  var box = el("div", "meshdrop node"), d = meshInfo;
+  if (!d){ box.textContent = "Reading the radio…"; return box; }
+  if (!d.ok){ box.textContent = "Could not read the radio: " + (d.error || "unknown"); return box; }
+  function row(l, v){ var r = el("div", "kv"); r.appendChild(el("span", "", l)); r.appendChild(el("b", "", String(v))); box.appendChild(r); }
+  function head(t){ box.appendChild(el("h4", "", t)); }
+  var s = d.state.self || {}, dev = d.state.device || {}, st = d.stats || {};
+  var core = st.core || {}, rad = st.radio || {}, pk = st.packets || {};
+  function hms(x){ x = Math.round(x); var h = Math.floor(x / 3600), m = Math.floor(x % 3600 / 60);
+    return (h ? h + " h " : "") + m + " min"; }
+  head("Node");
+  row("Name", s.name || "?");
+  row("Model", (dev.model || "?") + (dev.ver ? " " + dev.ver : ""));
+  if (s.public_key) row("Node ID", s.public_key.slice(0, 8).toUpperCase());
+  row("Port", d.state.connected ? (d.state.port || "") + " connected" : "not connected");
+  if (core.uptime_secs !== undefined) row("Uptime", hms(core.uptime_secs));
+  if (core.battery_mv) row("Battery", (core.battery_mv / 1000).toFixed(2) + " V");
+  head("Radio");
+  if (s.radio_freq) row("Frequency", s.radio_freq + " MHz");
+  if (s.radio_bw) row("Bandwidth / SF / CR", s.radio_bw + " kHz / " + s.radio_sf + " / " + s.radio_cr);
+  if (s.tx_power !== undefined) row("TX power", s.tx_power + " dBm");
+  if (rad.noise_floor !== undefined) row("Noise floor", rad.noise_floor + " dBm");
+  if (rad.last_rssi !== undefined) row("Last heard", rad.last_rssi + " dBm, SNR " + rad.last_snr + " dB");
+  if (rad.tx_air_secs !== undefined) row("Airtime", "TX " + rad.tx_air_secs + " s, RX " + rad.rx_air_secs + " s");
+  head("Packets");
+  if (pk.recv !== undefined) row("Received", pk.recv + " (" + pk.recv_errors + " errors)");
+  if (pk.sent !== undefined) row("Sent", pk.sent + " (" + pk.flood_tx + " flood, " + pk.direct_tx + " direct)");
+  if (core.errors !== undefined) row("Radio errors / queue", core.errors + " / " + core.queue_len);
+  return box;
+}
+function whoBox(users){
+  var calls = users.filter(function(u){ return !u.guest; }).map(function(u){ return u.label; });
+  var guests = users.length - calls.length, box = el("div", "meshdrop");
+  if (!users.length){ box.textContent = "Nobody is using the bridge right now."; return box; }
+  calls.forEach(function(x){ box.appendChild(el("div", "", x)); });
+  if (guests) box.appendChild(el("div", "", guests + (guests === 1 ? " guest" : " guests")));
+  return box;
+}
+/* MeshCore box: show only gateway activity (direct messages, the bridge's own
+   channel and its log lines), hiding the other channels' chatter. Remembered. */
+var gwOnly = false;
+try { gwOnly = localStorage.getItem("lc-gw") === "1"; } catch (e) {}
+function gatewayButton(){
+  var b = el("button", "gwbtn" + (gwOnly ? " on" : ""), gwOnly ? "Gateway only" : "All activity");
+  b.type = "button";
+  b.title = gwOnly ? "Showing only gateway activity. Click to show all mesh channels too."
+                   : "Showing everything the bridge hears. Click to show only gateway activity.";
+  b.addEventListener("click", function(ev){
+    ev.stopPropagation(); ev.preventDefault();
+    gwOnly = !gwOnly;
+    try { localStorage.setItem("lc-gw", gwOnly ? "1" : "0"); } catch (e) {}
+    repaintNow();
+  });
+  return b;
+}
+/* Envelope for mail waiting to forward. Click it to list the stations with mail
+   and start forwarding to one of them, or to all. Starting asks twice (the button
+   turns red and must be clicked again within 6 s) because it keys the radio. */
+var mailOpen = false, armed = null, armTimer = null;
+function repaintNow(){ sig = {}; if (lastState) paint(lastState); }
+function startForward(key){
+  if (armed !== key){
+    armed = key; clearTimeout(armTimer);
+    armTimer = setTimeout(function(){ armed = null; repaintNow(); }, 6000);
+    repaintNow(); return;
+  }
+  armed = null; clearTimeout(armTimer); repaintNow();
+  fetch("/api/forward", {method: "POST", headers: {"Content-Type": "application/json"},
+                         body: JSON.stringify(key === "*" ? {all: true} : {call: key})})
+    .then(function(r){ return r.json(); })
+    .then(function(j){ toast(j.msg || (j.ok ? "Started" : "Failed"), !j.ok); })
+    .catch(function(){ toast("Could not reach the console server", true); });
+}
+function forwardBox(queue){
+  var box = el("div", "meshdrop fwd menu"), msgs = queue.reduce(function(a, q){ return a + q.n; }, 0);
+  function row(label, key, text){
+    var r = el("div", "row item" + (armed === key ? " armed" : ""));
+    r.addEventListener("click", function(ev){ ev.stopPropagation(); startForward(key); });
+    r.appendChild(el("span", "", armed === key ? label + " - click again to start" : label));
+    box.appendChild(r);
+  }
+  if (queue.length > 1)
+    row("Forward to all " + queue.length + " stations (" + msgs + " messages)", "*", "Forward");
+  queue.forEach(function(q){
+    row("Forward to " + q.call + " (" + q.n + (q.n === 1 ? " message)" : " messages)"), q.call, "Forward");
+  });
+  box.appendChild(el("div", "hint", "Starts BPQMail's forwarding connection. Each station's connect script may key the radio."));
+  return box;
+}
+function envelopeIcon(queue){
+  var total = queue.reduce(function(a, q){ return a + q.n; }, 0);
+  var NS = "http://www.w3.org/2000/svg", s = document.createElementNS(NS, "svg");
+  s.setAttribute("viewBox", "0 0 24 24"); s.setAttribute("width", "24"); s.setAttribute("height", "24");
+  var r = document.createElementNS(NS, "rect");
+  [["x", 2], ["y", 5], ["width", 20], ["height", 14], ["rx", 2], ["fill", "none"],
+   ["stroke", "currentColor"], ["stroke-width", 2]].forEach(function(a){ r.setAttribute(a[0], a[1]); });
+  var p = document.createElementNS(NS, "path");
+  [["d", "M3 7l9 6 9-6"], ["fill", "none"], ["stroke", "currentColor"], ["stroke-width", 2],
+   ["stroke-linejoin", "round"]].forEach(function(a){ p.setAttribute(a[0], a[1]); });
+  s.appendChild(r); s.appendChild(p);
+  var w = el("button", "env" + (mailOpen ? " open" : ""));
+  w.type = "button";
+  w.title = "Mail waiting to forward:\n" + queue.map(function(q){
+    return q.call + ": " + q.n + (q.n === 1 ? " message" : " messages"); }).join("\n") +
+    "\n(click to forward)";
+  w.appendChild(s); w.appendChild(el("span", "", String(total)));
+  w.addEventListener("click", function(ev){
+    ev.stopPropagation(); ev.preventDefault();
+    mailOpen = !mailOpen; armed = null; repaintNow();
+  });
+  var wrap = el("span", "peoplewrap envwrap"); wrap.appendChild(w);
+  if (mailOpen) wrap.appendChild(forwardBox(queue));
+  return wrap;
+}
+function cardMode(c, st){
+  if (!c.up) return "down";
+  if (c.role === "connections") return "plain";
+  if (c.interlocked) return "locked";
+  if (c.role === "mail" && st.mail.sessions.length) return "live";
+  if (c.role === "chat" && st.chat.sessions.length) return "live";
+  if (c.kind === "packet") return c.held_by ? "live" : "up";
+  if (c.state === "connected") return "live";
+  if (c.state === "incoming" || c.state === "calling") return "ring";
+  return "up";
+}
+function badgeFor(c, mode, now, st){
+  if (mode === "down") return {text: "DOWN", cls: "down"};
+  if (mode === "plain") return {text: "", cls: ""};
+  if (mode === "locked") return {text: "INTERLOCKED", cls: "locked"};
+  if (c.kind === "packet"){
+    if (c.held_by) return {text: "IN USE", cls: "live"};
+    if (c.last_tx_t && now - c.last_tx_t < 3) return {text: "TRANSMITTING", cls: "tx"};
+    if (c.last_rx_t && now - c.last_rx_t < 3) return {text: "RECEIVING", cls: "rx"};
+    return {text: "UP", cls: "up"};
+  }
+  if (c.role === "mail" && st.mail.sessions.length)
+    return {text: "LIVE · " + st.mail.sessions.length + " connected", cls: "live"};
+  if (c.role === "chat" && st.chat.sessions.length)
+    return {text: "LIVE · " + st.chat.sessions.length + " connected", cls: "live"};
+  if (c.state === "connected") return {text: "LIVE", cls: "live"};
+  if (c.state === "incoming") return {text: "INCOMING CALL", cls: "ring"};
+  if (c.state === "calling" && c.calling) return {text: "CALLING " + c.calling.peer + " " + c.calling.attempt + "/" + c.calling.of, cls: "ring"};
+  return {text: "UP", cls: "up"};
+}
+
+function buildCard(c, now, st){
+  var mode = cardMode(c, st), node = el("div", "panel " + mode);
+  if (c.kind === "packet"){
+    if (c.last_rx_t && now - c.last_rx_t < 2) node.classList.add("rxflash");
+    if (c.last_tx_t && now - c.last_tx_t < 2) node.classList.add("txflash");
+  }
+  var b = badgeFor(c, mode, now, st), hd = el("div", "hd");
+  var nm = el("div", "nm", c.name);
+  if (c.modem && !c.mesh_users) nm.appendChild(el("small", "", c.modem));
+  if (c.mesh_users) nm.appendChild(infoIcon());
+  linkable(nm, c.link);
+  if (c.link && GO[c.link]) nm.classList.add("go");
+  var lk = lockIcon(c, now); if (lk) nm.appendChild(lk);
+  if (c.role === "mail" && st.mail.queue && st.mail.queue.length) nm.appendChild(envelopeIcon(st.mail.queue));
+  if (c.mesh_users) nm.appendChild(peopleIcon(c.mesh_users));
+  if (c.mesh_users) nm.appendChild(gatewayButton());
+  hd.appendChild(nm);
+  if (b.text) hd.appendChild(el("span", "badge " + b.cls, b.text));
+  node.appendChild(hd);
+  if (!c.up) c.why.forEach(function(w){ node.appendChild(el("div", "why", w)); });
+  if (c.interlocked){
+    var rad = st.radios.filter(function(r){ return r.ports.indexOf(c.name) >= 0; })[0];
+    node.appendChild(el("div", "last", "Interlocked" + (rad && rad.holds.length ? ": " + rad.holds.join("; ") : "")));
+  }
+  if (c.held_by) node.appendChild(el("div", "last", "Held by " + c.held_by + " (a session attached to this port)"));
+
+  if (c.kind === "vara" || c.kind === "tail"){
+    if (c.state === "connected" && c.session && !c.mesh_users){
+      var s = c.session, big = el("div", "big");
+      big.appendChild(el("span", "call", s.peer));
+      big.appendChild(el("span", "dir", (s.direction === "out" ? "we called" : s.direction === "in" ? "called us" + (s.role ? " (" + s.role + ")" : "") : "")
+        + (s.bw ? "  ·  " + s.bw + " Hz" : "")));
+      big.appendChild(el("span", "el", dur(now - s.start)));
+      node.appendChild(big);
+    } else if (c.state === "incoming"){
+      var b2 = el("div", "big"); b2.appendChild(el("span", "call", "Incoming…"));
+      b2.appendChild(el("span", "dir", "caller not identified yet"));
+      node.appendChild(b2);
+    } else if (c.state === "calling" && c.calling){
+      var b3 = el("div", "big"); b3.appendChild(el("span", "call", c.calling.peer));
+      b3.appendChild(el("span", "dir", "attempt " + c.calling.attempt + " of " + c.calling.of));
+      node.appendChild(b3);
+    }
+  }
+
+  if (c.kind === "vara"){
+    var active = c.state !== "idle", sn = c.sn;
+    if (active && sn !== null && sn !== undefined)
+      node.appendChild(meter("S/N", (sn > 0 ? "+" : "") + sn.toFixed(1) + " dB", (sn + 15) / 35, snColor(sn)));
+    else node.appendChild(meter("S/N", active ? "no reading" : "-", 0, "var(--idle)"));
+    var maxRate = 200;
+    for (var i = 0; i < c.hist.length; i++) maxRate = Math.max(maxRate, c.hist[i][2] || 0);
+    maxRate = Math.max(maxRate, c.rate_bps || 0) * 1.25;
+    node.appendChild(meter("Speed", (c.rate_bps || 0) + " bps", (c.rate_bps || 0) / maxRate, "var(--rx)"));
+    if (active && c.hist.length > 1) node.appendChild(spark(c.hist));
+    var tr = c.traffic, row = el("div", "kv");
+    row.appendChild(el("span", "", "Channel " + ((c.status && c.status["Channel State"]) || "-")));
+    row.appendChild(el("b", "", tr ? "sent " + bytes(tr[0]) + " · received " + bytes(tr[1]) + " · queued " + tr[2] : ""));
+    node.appendChild(row);
+  }
+
+  if (c.kind === "packet"){
+    var r1 = el("div", "kv");
+    r1.appendChild(el("span", "", "Frames this run"));
+    r1.appendChild(el("b", "", "heard " + c.rx_frames + " · sent " + c.tx_frames));
+    node.appendChild(r1);
+    var r2 = el("div", "kv"), lh = c.last_heard || (c.heard && c.heard[0]);
+    r2.appendChild(el("span", "", "Last heard"));
+    r2.appendChild(el("b", "", lh ? lh.call + ", " + ago(lh.t) : "nothing yet"));
+    node.appendChild(r2);
+  }
+
+  if (c.role === "mail"){
+    var cn = st.mail.counters, parts = [];
+    Object.keys(cn).forEach(function(k){ parts.push(k.toLowerCase() + " " + cn[k]); });
+    if (parts.length) node.appendChild(el("div", "last", parts.join(" · ")));
+    st.mail.sessions.forEach(function(x){ node.appendChild(el("div", "last", "Connected: " + x)); });
+  }
+  if (c.role === "chat")
+    st.chat.sessions.forEach(function(x){ node.appendChild(el("div", "last", "Connected: " + x)); });
+
+  if ((c.kind === "vara" || c.kind === "tail") && c.state === "idle" && c.role !== "mail" && c.role !== "connections"){
+    var ls = c.last_session;
+    if (ls){
+      var line = el("div", "last"), parts2 = [];
+      parts2.push(ls.peer || ls.who || "?");
+      if (ls.direction) parts2.push(ls.direction === "out" ? "outgoing" : "incoming" + (ls.role ? " to " + ls.role : ""));
+      if (ls.dur) parts2.push("lasted " + ls.dur);
+      else if (ls.unseen_end) parts2.push("end not seen");
+      else if (ls.end) parts2.push("lasted " + dur(ls.end - ls.start));
+      if (ls.tx !== undefined) parts2.push("sent " + bytes(ls.tx) + ", received " + bytes(ls.rx));
+      if (ls.avg_sn !== undefined && ls.avg_sn !== null) parts2.push("avg S/N " + ls.avg_sn + " dB");
+      var when = ls.unseen_end ? ls.start : ls.end;
+      line.appendChild(el("span", "", "Last call "));
+      line.appendChild(el("b", "", parts2.join(" · ")));
+      line.appendChild(el("span", "", ", " + ago(when)));
+      node.appendChild(line);
+    } else if (c.kind === "vara"){
+      node.appendChild(el("div", "last", "No call since the console started watching."));
+    }
+  }
+
+  c.sources.forEach(function(s){
+    if (s.ok === false && c.up) node.appendChild(el("div", "why", s.name + ": " + s.error));
+  });
+
+  // The MeshCore bridge's messages are free text: let them wrap so they can be read.
+  var wrap = c.kind === "tail" && !c.role;
+  var feed = el("div", "feed" + (wrap ? " wrap" : ""));
+  var onlyGw = !!c.mesh_users && gwOnly;
+  for (var k = c.feed.length - 1; k >= 0 && feed.childNodes.length < 100; k--){
+    var f = c.feed[k];
+    if (onlyGw && f.gw === false) continue;            // public mesh chatter
+    var d = el("div", f.cls);
+    d.appendChild(el("span", "t", stamp(f.t)));
+    d.appendChild(document.createTextNode(f.text));
+    d.title = stamp(f.t) + "  " + f.text;
+    feed.appendChild(d);
+  }
+  if (!feed.childNodes.length)
+    feed.appendChild(el("div", "", onlyGw && c.feed.length ? "No gateway activity yet." : "Nothing yet."));
+  node.appendChild(feed);
+  return node;
+}
+
+function hot(c, now){
+  return (c.state && c.state !== "idle") ||
+    (c.kind === "packet" && ((c.last_rx_t && now - c.last_rx_t < 4) || (c.last_tx_t && now - c.last_tx_t < 4)));
+}
+function renderCards(st){
+  var now = st.now, seen = {};
+  var hosts = {chan: $("cards"), svc: $("services")};
+  st.cards.forEach(function(c){
+    var host = c.port ? hosts.chan : hosts.svc;
+    seen[c.id] = true;
+    var liveSvc = (c.role === "mail" && st.mail.sessions.length) || (c.role === "chat" && st.chat.sessions.length);
+    var bucket = (hot(c, now) || liveSvc) ? Math.floor(now) : Math.floor(now / 10);
+    var key = JSON.stringify([c, c.role === "mail" ? st.mail : c.role === "chat" ? st.chat : 0]) + "|" + bucket;
+    var cur = host.querySelector('[data-id="' + c.id + '"]');
+    if (cur && sig[c.id] === key) return;
+    sig[c.id] = key;
+    var fresh = buildCard(c, now, st);
+    fresh.setAttribute("data-id", c.id);
+    if (cur) host.replaceChild(fresh, cur); else host.appendChild(fresh);
+  });
+  [hosts.chan, hosts.svc].forEach(function(host){
+    Array.prototype.slice.call(host.children).forEach(function(n){
+      if (!seen[n.getAttribute("data-id")]) host.removeChild(n);
+    });
+  });
+}
+
+/* ---- radios ---- */
+function buildRadio(r, now){
+  var node = el("div", "panel " + r.state);
+  var hd = el("div", "hd"), nm = el("div", "nm", r.name);
+  if (r.role) nm.appendChild(el("small", "", r.role));
+  linkable(nm, r.link); if (r.link && GO[r.link]) nm.classList.add("go");
+  hd.appendChild(nm);
+  var label = {down: "DOWN", live: "LIVE", ring: "INCOMING", up: "UP", stopped: "SCAN STOPPED"}[r.state];
+  var cls = r.state;
+  if (r.state === "up" && r.tx){ label = "TRANSMITTING"; cls = "tx"; }
+  else if (r.state === "up" && r.rx){ label = "RECEIVING"; cls = "rx"; }
+  hd.appendChild(el("span", "badge " + cls, label));
+  node.appendChild(hd);
+  var fr = el("div", "freq");
+  fr.appendChild(el("span", "f", r.freq || "?"));
+  fr.appendChild(el("span", "u", "MHz"));
+  fr.appendChild(el("span", "m", r.mode || ""));
+  node.appendChild(fr);
+  var s = el("div", "src " + r.src,
+    r.src === "radio" ? "read from the radio" :
+    r.src === "bpq" ? "BPQ32's number, NOT from the radio" :
+    "as configured, not from the radio");
+  if (r.note) s.title = r.note;
+  node.appendChild(s);
+  if (r.state === "down") r.why.forEach(function(w){ node.appendChild(el("div", "why", w)); });
+  var use = r.state === "down" ? "Not usable right now" :
+            r.live.length ? "In a call: " + r.live.join(", ") :
+            r.ring.length ? "Incoming: " + r.ring.join(", ") :
+            r.scan === "on" ? "Scanning, nobody connected" :
+            r.name === "FT-991A" ? "Scanning, nobody connected" : "Listening";
+  if (r.state === "stopped"){
+    node.appendChild(el("div", "stopmsg", "Scanning stopped"));
+    (r.holds.length ? r.holds : ["no session found holding the radio"]).forEach(function(h){
+      node.appendChild(el("div", "sub", h));
+    });
+  } else node.appendChild(el("div", "sub", use));
+  return node;
+}
+function renderRadios(st){
+  var host = $("radios"), key = JSON.stringify(st.radios) + "|" + Math.floor(st.now / 2);
+  if (host.getAttribute("data-k") === key) return;
+  host.setAttribute("data-k", key);
+  host.replaceChildren();
+  st.radios.forEach(function(r){ host.appendChild(buildRadio(r, st.now)); });
+  if (!st.radios.length) host.appendChild(el("div", "sub", "No radios configured."));
+}
+
+/* ---- apps ---- */
+function renderApps(st){
+  var host = $("apps"), key = JSON.stringify(st.apps) + "|" + Math.floor(st.now / 5);
+  if (host.getAttribute("data-k") === key) return;
+  host.setAttribute("data-k", key);
+  host.replaceChildren();
+  st.apps.forEach(function(a){
+    var mode = a.up === false ? "down" : a.sessions > 0 ? "live" : "up";
+    var n = el("div", "panel app " + mode);
+    var hd = el("div", "hd"), nm = el("div", "nm", a.name);
+    linkable(nm, a.link); if (GO[a.link]) nm.classList.add("go");
+    hd.appendChild(nm);
+    hd.appendChild(el("span", "badge " + mode,
+      mode === "down" ? "DOWN" : mode === "live" ? "IN USE" + (a.sessions > 1 ? " ×" + a.sessions : "") : "UP"));
+    n.appendChild(hd);
+    if (a.call) n.appendChild(el("div", "sub mono", a.call));
+    var last = a.last;
+    if (a.sessions > 0){
+      n.appendChild(el("div", "sub inuse", "In use by " + (a.who.length ? a.who.join(", ") : "someone")));
+    } else if (a.up !== false){
+      n.appendChild(el("div", "sub", a.doing || "Idle"));
+    }
+    if (a.sessions === 0 && last)
+      n.appendChild(el("div", "sub dim", "Last used by " + last.who + (last.mode && last.mode !== "now" ? " (" + last.mode + ")" : "") + ", " + ago(last.t)));
+    host.appendChild(n);
+  });
+}
+
+function renderNode(st){
+  var box = $("node"); box.replaceChildren();
+  function row(l, v){ var d = el("div", "kv"); d.appendChild(el("span", "", l)); d.appendChild(el("b", "", v)); box.appendChild(d); }
+  row("Node users", st.users.length ? st.users.map(function(u){ return u.Call || u.callSign || u.call || "?"; }).join(", ") : "none");
+  row("Node-to-node links", st.links.length ? st.links.map(function(l){ return l.farCall + " (" + l.state + ")"; }).join(", ") : "none");
+  row("Node", (st.node.call || "?") + "  " + (st.node.version || ""));
+  row("Console running since", clock12(st.started));
+}
+function renderSources(st){
+  var box = $("sources"); box.replaceChildren();
+  var all = st.sources.slice();
+  st.cards.forEach(function(c){ c.sources.forEach(function(s){ all.push(s); }); });
+  all.forEach(function(s){
+    var d = el("div", "srow" + (s.ok === false ? " bad" : ""));
+    d.appendChild(el("span", "", s.name));
+    d.appendChild(el("span", "", s.ok === null ? "waiting" : s.ok ? "ok" : (s.error || "failing")));
+    box.appendChild(d);
+  });
+}
+function renderBanners(st){
+  var box = $("banners"), keepLost = box.querySelector(".lost");
+  box.replaceChildren();
+  if (keepLost) box.appendChild(keepLost);
+  if (st.sources.some(function(s){ return s.name === "BPQ32 web server" && s.ok === false; }))
+    box.appendChild(el("div", "banner", "BPQ32's web server is not answering. Numbers below may be out of date."));
+}
+
+function paint(st){
+  GO = st.go || {};
+  $("title").replaceChildren(document.createTextNode((st.node.call || "Node") + " "), el("span", "", "live console"));
+  renderBanners(st); renderSummary(st); renderApps(st); renderRadios(st); renderCards(st);
+  renderNode(st); renderSources(st);
+  var heading = "";
+  st.cards.forEach(function(c){
+    if (c.kind === "packet" || !c.state) return;
+    var was = prevKind[c.id];
+    if (was !== undefined && was !== c.state && c.role !== "connections"){
+      if (c.state === "incoming") beep(880, 240);
+      if (c.state === "connected"){ beep(660, 150); setTimeout(function(){ beep(990, 220); }, 200); }
+    }
+    prevKind[c.id] = c.state;
+    if (!heading && c.state === "connected" && c.session) heading = c.session.peer + " on " + c.name;
+    else if (!heading && c.state === "incoming") heading = "Incoming call on " + c.name;
+  });
+  document.title = (heading ? "● " + heading + " — " : "") + (st.node.call || "Node") + " live console";
+}
+
+function tickClock(){
+  var now = Date.now() / 1000;
+  $("clock").textContent = clock12(now);
+  $("utc").textContent = new Date().toISOString().slice(11, 19) + " UTC";
+  var gap = (Date.now() - lastOk) / 1000, host = $("banners"), old = host.querySelector(".lost");
+  if (gap > 6){
+    if (!old){ old = el("div", "banner lost"); host.insertBefore(old, host.firstChild); }
+    old.textContent = "Lost contact with the live console server " + Math.round(gap) + " s ago. Everything on this page is stale.";
+  } else if (old){ host.removeChild(old); }
+}
+
+function poll(){
+  fetch("/api/state", {cache: "no-store"}).then(function(r){
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    return r.json();
+  }).then(function(st){
+    offset = Date.now() / 1000 - st.now;
+    lastOk = Date.now(); lastState = st;
+    try { paint(st); } catch (e) { console.error("paint failed", e); }
+  }).catch(function(e){ console.error("poll failed", e); });
+}
+setInterval(poll, 1000);
+setInterval(tickClock, 1000);
+poll(); tickClock();
+</script>
+</body>
+</html>
