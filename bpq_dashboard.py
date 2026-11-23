@@ -3301,13 +3301,13 @@ syncAllKpis('','',true);
 function filterGwTable(from, to, showAll) {{
   document.querySelectorAll('#gw-tbody tr').forEach(tr=>{{
     const dates=(tr.dataset.dates||'').split(',').filter(Boolean);
-    tr.style.display=(showAll||dates.length===0||dates.some(d=>d>=from&&d<=to))?'':'none';
+    tr.style.display=(showAll||dates.some(d=>d>=from&&d<=to))?'':'none';
   }});
 }}
 function filterBbsTable(from, to, showAll) {{
   document.querySelectorAll('#bbs-tbody tr').forEach(tr=>{{
     const dates=(tr.dataset.dates||'').split(',').filter(Boolean);
-    tr.style.display=(showAll||dates.length===0||dates.some(d=>d>=from&&d<=to))?'':'none';
+    tr.style.display=(showAll||dates.some(d=>d>=from&&d<=to))?'':'none';
   }});
 }}
 // ─────────────────────────────────────────────────────────────────────────────
@@ -3367,8 +3367,8 @@ function stationActiveInRange(st, from, to, showAll) {{
   if(st.type==='home') return true;
   // No date restriction
   if(showAll) return true;
-  // Station has no date info → show it (conservative)
-  if(!st.dates||st.dates.length===0) return true;
+  // Station has no date info → only shown under "All"
+  if(!st.dates||st.dates.length===0) return false;
   return st.dates.some(d => d>=from && d<=to);
 }}
 
@@ -3384,7 +3384,7 @@ function filterByRange(from, to, showAll) {{
   // 2. Filter BBS detail rows
   document.querySelectorAll('#bbs-tbody tr').forEach(tr=>{{
     const dates=(tr.dataset.dates||'').split(',').filter(Boolean);
-    tr.style.display=(showAll||dates.length===0||dates.some(d=>d>=from&&d<=to))?'':'none';
+    tr.style.display=(showAll||dates.some(d=>d>=from&&d<=to))?'':'none';
   }});
 
   renderBbsModes(from, to, showAll);
@@ -3393,13 +3393,13 @@ function filterByRange(from, to, showAll) {{
   // 3. Filter gateway rows
   document.querySelectorAll('#gw-tbody tr').forEach(tr=>{{
     const dates=(tr.dataset.dates||'').split(',').filter(Boolean);
-    tr.style.display=(showAll||dates.length===0||dates.some(d=>d>=from&&d<=to))?'':'none';
+    tr.style.display=(showAll||dates.some(d=>d>=from&&d<=to))?'':'none';
   }});
 
   // 4. Filter bar chart rows (Guest BBS and Partner BBS sections)
   document.querySelectorAll('.guest-bar,.partner-bar').forEach(el=>{{
     const dates=(el.dataset.dates||'').split(',').filter(Boolean);
-    el.style.display=(showAll||dates.length===0||dates.some(d=>d>=from&&d<=to))?'':'none';
+    el.style.display=(showAll||dates.some(d=>d>=from&&d<=to))?'':'none';
   }});
 
   // 4. Render dynamic content
