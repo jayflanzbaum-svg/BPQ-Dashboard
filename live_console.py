@@ -37,6 +37,7 @@ import html
 import json
 import logging
 import logging.handlers
+import os
 import re
 import socket
 import struct
@@ -44,6 +45,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -51,6 +53,10 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 log = logging.getLogger("liveconsole")
+
+RESTARTABLE = {}         # health label -> terminal tab key, from live_console.cfg [restart]
+RESTART_GAP = 20         # seconds before the same item may be restarted again
+_restart_last = {}
 
 FEED_KEEP = 300          # feed lines kept per card
 FEED_SEND = 100          # feed lines sent to the page
@@ -174,7 +180,8 @@ def classify_driver_line(text):
 _VARA_TS_RE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\s+(.*\S)\s*$")
 _VARA_CALLING_RE = re.compile(r"^Connecting to (\S+?)\.\.\.\s*(\d+)/(\d+)")
 _VARA_CONNECTED_RE = re.compile(r"^(\S+) connected\b\s*(.*)$")
-_VARA_AVGSN_RE = re.compile(r"^(\S+) Average S/N:\s*(-?[\d.]+)\s*dB")
+_VARA_CONNECTED_TO_RE = re.compile(r"^Connected to (\S+)\s*(.*)$")     # "Connected to N5MDT-4  VARA HF v4.9.0"
+_VARA_AVGSN_RE =re.compile(r"^(\S+) Average S/N:\s*(-?[\d.]+)\s*dB")
 _VARA_DISC_RE = re.compile(
     r"^Disconnected\s+TX:\s*(\d+)\s*Bytes\s*\(Max:\s*(\d+)\s*bps\)\s+"
     r"RX:\s*(\d+)\s*Bytes\s*\(Max:\s*(\d+)\s*bps\)\s+Session Time:\s*(\S+)")
@@ -223,6 +230,9 @@ def parse_vara_log_line(line):
             "rx": int(c.group(5)), "max_rx_bps": int(c.group(6)),
             "dur": c.group(7)}, text
     c = _VARA_CONNECTED_RE.match(text)
+    if c:
+        return t, "connected", {"peer": c.group(1), "detail": c.group(2).strip()}, text
+    c = _VARA_CONNECTED_TO_RE.match(text)       # our outgoing call was answered
     if c:
         return t, "connected", {"peer": c.group(1), "detail": c.group(2).strip()}, text
     if _VARA_WARN_RE.search(text):
@@ -691,6 +701,7 @@ class FeedHistory:
         except OSError as e:
             self._fail("cannot read", e)
             return []
+        keep.sort(key=lambda e: e["t"])
         keep = keep[-self.keep:]
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -769,19 +780,46 @@ class Card:
         self.last_tx_t = 0.0
         self.last_heard = None       # {"call", "t"}
 
-    def add_feed(self, t, cls, text, key=None, gw=None):
+    def add_feed(self, t, cls, text, key=None, gw=None, drv=None):
         """Append a feed line. With a key, replace the previous line if it
         carries the same key (repeating 'Connecting to X 3/15' updates).
-        gw=False marks a MeshCore line that is not gateway activity."""
+        gw=False marks a MeshCore line that is not gateway activity.
+        drv='connected' etc. marks a stand-in line made from BPQ32's driver log
+        until the modem's own log reports the same event (see drop_drv).
+        A line older than the newest one (a log that was written late) goes in
+        at its place in time, not at the end."""
         entry = {"t": round(t, 1), "cls": cls, "text": text[:400], "key": key}
         if gw is False:
             entry["gw"] = False
-        if key and self.feed and self.feed[-1].get("key") == key:
-            self.feed[-1] = entry
+        if drv:
+            entry["drv"] = drv
+        feed = self.feed
+        if key and feed and feed[-1].get("key") == key:
+            feed[-1] = entry
+            return
+        if feed and entry["t"] < feed[-1]["t"] - 1.0:
+            if len(feed) == feed.maxlen:
+                if entry["t"] < feed[0]["t"]:
+                    return                    # older than everything kept
+                feed.popleft()
+            i = len(feed)
+            while i > 0 and feed[i - 1]["t"] > entry["t"]:
+                i -= 1
+            feed.insert(i, entry)
         else:
-            self.feed.append(entry)
-            if self.history is not None:
-                self.history.save(entry)
+            feed.append(entry)
+        if self.history is not None:
+            self.history.save(entry)
+
+    def drop_drv(self, grp, t, window=120):
+        """The modem's own log has now reported an event of kind grp at time t:
+        remove the nearest stand-in line for it made from the driver log."""
+        best, gap = None, window + 1
+        for e in self.feed:
+            if e.get("drv") == grp and abs(e["t"] - t) < gap:
+                best, gap = e, abs(e["t"] - t)
+        if best is not None:
+            self.feed.remove(best)
 
     # ---- call state (vara-style cards) ----
 
@@ -918,6 +956,7 @@ class Card:
         d = {"id": self.id, "name": self.name, "kind": self.kind,
              "port": self.port, "modem": self.modem, "role": self.role,
              "up": not why, "why": why, "link": self.link_key,
+             "rs": self.health_label if self.health_label in RESTARTABLE else "",
              "interlocked": self.interlocked, "unlocked_t": self.unlocked_t,
              "held_by": self.held_by,
              "feed": [{k: e[k] for k in ("t", "cls", "text", "gw") if k in e}
@@ -991,6 +1030,79 @@ class State:
         self.focus_links = {}        # label -> "window:..." | "wt:N" | "url:..."
         self.call_names = {}         # callsign -> friendly name for the feed
         self.beacons = {}            # callsign -> label for its on-the-half-hour beacon login
+        self.popovers = {}           # link label -> "frame:URL" | "console" | "app:NAME"
+        self.frame_ok = {}           # URL -> True if FrameChecker found it can be framed
+
+    def popover_view(self):
+        """link label -> what a plain click opens over the page (only for labels
+        that also have a [links] entry, whose action the popover's 'open' button
+        repeats). A frame page that cannot be framed is left out: the click then
+        does what it always did."""
+        out = {}
+        for label, spec in self.popovers.items():
+            kind, _, arg = spec.partition(":")
+            if label not in self.focus_links:
+                continue
+            if kind == "frame":
+                if self.frame_ok.get(arg.strip()):
+                    out[label] = {"type": "frame", "src": arg.strip()}
+            elif kind in ("console", "app"):
+                out[label] = {"type": kind}
+        return out
+
+    def go_view(self):
+        """What the page may do when a name is clicked: open a page, raise a
+        window, and (pop) open a popover instead."""
+        pops = self.popover_view()
+        out = {}
+        for k, v in self.focus_links.items():
+            g = {"kind": "url", "href": v[4:]} if v.startswith("url:") else {"kind": "window"}
+            if k in pops:
+                g["pop"] = pops[k]
+            out[k] = g
+        return out
+
+    def panel(self, label, sid=None):
+        """Data for a console or app popover, or None for an unknown label.
+        For an app: its users (live first) and the conversation of the one named
+        by sid (default: the first live user, else the latest)."""
+        kind, _, arg = self.popovers.get(label, "").partition(":")
+        if kind == "console":
+            lines, err = read_console_lines()
+            return {"title": "BPQ32 console", "ok": not err, "msg": err,
+                    "lines": [{"text": t, "cls": classify_console_line(t)} for t in lines]}
+        if kind != "app":
+            return None
+        name = arg.strip()
+        with self.lock:
+            hm = {k: v["ok"] for k, v in self.health.items()}
+            view = next((v for v in self.app_view(hm) if v["name"] == name), None)
+            conn = next((c for c in self.cards.values() if c.role == "connections"), None)
+            feed = list(conn.feed) if conn else []
+        if view is None:
+            return None
+        mine = [e for e in feed if e["text"].startswith(name + " session")
+                or f"→ {name} (" in e["text"]]
+        output, note = read_app_output(app_log_path(name))
+        now = time.time()
+        events, conv_err = read_session_events(session_log_path(name))
+        sessions = build_sessions(events, now, view["sessions"])
+        live = [s for s in sessions if s["end"] is None]
+        who_now = view["who"]
+        for s in live:                           # apps that are not told the callsign: borrow BPQ's
+            if not s["who"] and len(live) == 1 and len(who_now) == 1:
+                s["who"] = who_now[0]
+        chosen = next((s for s in sessions if s["sid"] == sid), None) or \
+            (live[0] if live else (sessions[0] if sessions else None))
+        return {"title": name, "ok": True, "app": view,
+                "port": next((a.get("port") for a in self.apps if a["name"] == name), None),
+                "activity": [{"t": e["t"], "cls": e["cls"], "text": e["text"]} for e in mine[-60:]],
+                "output": output, "output_note": note, "now": now,
+                "tapped": bool(events), "conv_error": conv_err,
+                "sessions": [{k: s[k] for k in ("sid", "who", "start", "end", "last", "n_in", "n_out")}
+                             for s in sessions],
+                "sel": chosen["sid"] if chosen else "",
+                "msgs": shape_messages(chosen["msgs"]) if chosen else []}
 
     def source(self, name):
         with self.lock:
@@ -1011,8 +1123,7 @@ class State:
                     "health": [dict(v, name=k) for k, v in self.health.items()],
                     "cards": cards, "radios": self.radio_view(now, cards),
                     "apps": self.app_view(hm),
-                    "go": {k: ({"kind": "url", "href": v[4:]} if v.startswith("url:")
-                               else {"kind": "window"}) for k, v in self.focus_links.items()},
+                    "go": self.go_view(),
                     "users": self.users, "links": self.links,
                     "mail": dict(self.mail, queue=self.mail_queue),
                     "chat": self.chat,
@@ -1072,6 +1183,7 @@ class State:
                         "sessions": n, "who": self.app_who.get(a["name"], []) if n else [],
                         "doing": "" if n else doing,
                         "last": self.app_last.get(a["name"]),
+                        "rs": a.get("health") if a.get("health") in RESTARTABLE else "",
                         "link": a.get("link", a["name"])})
         return out
 
@@ -1276,20 +1388,32 @@ def apply_driver_lines(state, card, timed_lines, replay):
             # N4SFL-8 is the node, N4SFL-10 the Winlink gateway, N4SFL-1 the BBS.
             role = state.call_names.get(data["called"].upper(), data["called"]) if direction == "in" else ""
             card.on_connect(t, peer, direction, data["bw"], role)
+            # VARA writes its session log in batches, often only when the call
+            # ends (seen 2026-11-22: a live call showed 'Disconnected' from the
+            # call before as the newest line). With a VARA log, live events are
+            # shown from BPQ32's driver log meanwhile, and replaced by VARA's own
+            # line when it arrives (Card.drop_drv).
+            arrow = "from" if direction == "in" else "to"
+            msg = f"Connected {arrow} {peer}" + (f" ({data['bw']})" if data["bw"] else "")
             if not card.has_vara_log:
-                arrow = "from" if direction == "in" else "to"
-                card.add_feed(t, "ok", f"Connected {arrow} {peer}"
-                              + (f" ({data['bw']})" if data["bw"] else ""))
+                card.add_feed(t, "ok", msg)
+            elif not replay:
+                card.add_feed(t, "ok", msg, drv="connected")
         elif kind == "disconnected":
             was = card.session
             card.on_disconnect(t)
+            msg = "Disconnected" + (f" from {was['peer']}" if was else "")
             if not card.has_vara_log:
-                card.add_feed(t, "", "Disconnected" + (f" from {was['peer']}" if was else ""))
+                card.add_feed(t, "", msg)
+            elif not replay:
+                card.add_feed(t, "", msg, drv="disconnected")
         elif kind == "pending":
             if not card.has_vara_log:
                 if not replay:
                     card.on_incoming(t)
                 card.add_feed(t, "warn", "Incoming call", key="pending")
+            elif not replay:
+                card.add_feed(t, "warn", "Incoming call", key="pending", drv="incoming")
         elif kind == "cancelpending":
             if not card.has_vara_log:
                 if card.state == "incoming":
@@ -1306,6 +1430,8 @@ def apply_vara_lines(card, lines, replay):
         if not parsed:
             continue
         t, kind, data, text = parsed
+        if kind in ("incoming", "connected", "disconnected"):
+            card.drop_drv(kind, t)               # the stand-in made from BPQ32's driver log
         if kind == "incoming":
             card.on_incoming(t)
             card.add_feed(t, "warn", "Incoming call", key="incoming")
@@ -2131,6 +2257,308 @@ def focus_action(action, cfg):
     return False, "unknown link type"
 
 
+def restart_flag_dir():
+    base = os.environ.get("LOCALAPPDATA") or str(Path.home())
+    return Path(base) / "live_console" / "restart"
+
+
+def restart_item(label, cfg):
+    """Restart one node application or helper inside its own terminal tab.
+
+    The tab is never closed (that would reorder the window's tabs): the
+    console writes a flag file, ends the program, and the tab's script
+    (Launch\\tab_*.bat, loop :RUNAPP) sees the flag and starts the program
+    again in the same tab. Only labels listed in [restart] qualify, and the
+    browser sends nothing but the label. Returns (ok, message)."""
+    key = RESTARTABLE.get(label)
+    if not key or not re.fullmatch(r"[a-z]+", key):
+        return False, "that item cannot be restarted from here"
+    now = time.time()
+    if now - _restart_last.get(label, 0) < RESTART_GAP:
+        return False, f"{label} was restarted a moment ago"
+    flag = restart_flag_dir() / (key + ".flag")
+    if cfg.has_option("scripts", label):
+        needle = cfg.get("scripts", label).strip().replace("'", "''")
+        kill = (f"Get-CimInstance Win32_Process | Where-Object {{ $_.Name -match '^(py|python)' "
+                f"-and $_.CommandLine -like '*{needle}*' }} | "
+                "ForEach-Object { Stop-Process -Id $_.ProcessId -Force }")
+    elif cfg.has_option("processes", label):
+        exe = cfg.get("processes", label).strip().replace("'", "''")
+        kill = (f"Get-CimInstance Win32_Process | Where-Object {{ $_.Name -eq '{exe}' }} | "
+                "ForEach-Object { Stop-Process -Id $_.ProcessId -Force }")
+    else:
+        return False, "no program is configured for that item"
+    fdir = str(flag.parent).replace("'", "''")
+    fpath = str(flag).replace("'", "''")
+    ps = ("$t = Get-CimInstance Win32_Process -Filter \"Name='cmd.exe'\" | "
+          f"Where-Object {{ $_.CommandLine -like '*tab_{key}.bat*' }}; "
+          "if (-not $t) { 'notab'; exit }; "
+          f"New-Item -ItemType Directory -Force -Path '{fdir}' | Out-Null; "
+          f"Set-Content -Path '{fpath}' -Value 1; {kill}; 'ok'")
+    r = subprocess.run([r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                        "-NoProfile", "-NonInteractive", "-Command", ps],
+                       capture_output=True, text=True, timeout=30,
+                       creationflags=HealthChecker.NO_WINDOW)
+    out = (r.stdout or "").strip()
+    if out != "ok":
+        try:
+            flag.unlink()
+        except OSError:
+            pass
+        if out == "notab":
+            return False, f"{label}'s terminal tab is not open; use Stack > Restart on the dashboard"
+        log.error("restart %s failed: %r %r", label, out, (r.stderr or "")[:200])
+        return False, "restart failed, see live_console.log"
+    _restart_last[label] = now
+
+    def cleanup():                     # the tab removes the flag itself; this is only a safety net
+        try:
+            flag.unlink()
+        except OSError:
+            pass
+    threading.Timer(60, cleanup).start()
+    log.info("restart %s (tab %s)", label, key)
+    return True, f"restarting {label} in its tab"
+
+
+# ---- popovers: a click on a tile name opens a panel over the page ----------
+
+def frame_allowed(headers, origins):
+    """True if a page sent with these response headers may be shown inside a
+    frame on every one of `origins` (this console's own addresses). A page with
+    X-Frame-Options (DENY or SAMEORIGIN) is refused: it is on another port, so
+    it is another origin either way. A CSP frame-ancestors list must name the
+    console (or *)."""
+    if (headers.get("X-Frame-Options") or "").strip():
+        return False
+    for part in (headers.get("Content-Security-Policy") or "").split(";"):
+        bits = part.split()
+        if bits and bits[0].lower() == "frame-ancestors":
+            srcs = [b.lower() for b in bits[1:]]
+            return "*" in srcs or all(o.lower() in srcs for o in origins)
+    return True
+
+
+class FrameChecker(threading.Thread):
+    """Looks every 30 s at each page that is set to open in a popover and notes
+    whether it allows framing. A page that does not (or is down) keeps its old
+    click behaviour, so a click never opens an empty box."""
+
+    def __init__(self, state, urls, origins):
+        super().__init__(daemon=True, name="frame-check")
+        self.state, self.urls, self.origins = state, urls, origins
+
+    def check(self, url):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "live-console"})
+            with urllib.request.urlopen(req, timeout=3) as r:
+                return frame_allowed(r.headers, self.origins), ""
+        except Exception as e:
+            return False, str(e)[:100]
+
+    def run(self):
+        while True:
+            for url in self.urls:
+                ok, why = self.check(url)
+                if self.state.frame_ok.get(url) != ok:
+                    log.info("popover page %s: %s", url, "can be framed" if ok else
+                             ("cannot be framed" + (f" ({why})" if why else "")))
+                self.state.frame_ok[url] = ok
+            time.sleep(30)
+
+
+def classify_console_line(text):
+    """Colour class for a line of BPQ32's console window."""
+    low = text.lower()
+    if re.search(r"bad config|not recogni[sz]ed|too long|truncated|fail|error|invalid|not respond", low):
+        return "warn"
+    if low.startswith(("connected to", "port initialisation complete", "conversion")) or "successful" in low:
+        return "ok"
+    if low.startswith("initialising port"):
+        return "rx"
+    return ""
+
+
+def read_console_lines(max_lines=500):
+    """The text of BPQ32's console window (its list box), read straight from
+    the window. Returns (lines, error)."""
+    ctypes, wintypes, u = _user32()
+    frame = next((h for h, c, t in list_windows()
+                  if c == "MdiFrame" and t.startswith("BPQ32 Console")), None)
+    if not frame:
+        return [], "the BPQ32 Console window is not open"
+    kids = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def cb(h, _):
+        cls = ctypes.create_unicode_buffer(64)
+        u.GetClassNameW(h, cls, 64)
+        n = u.GetWindowTextLengthW(h)
+        title = ctypes.create_unicode_buffer(n + 1)
+        u.GetWindowTextW(h, title, n + 1)
+        kids.append((h, cls.value, title.value))
+        return True
+
+    u.EnumChildWindows(frame, cb, 0)
+    # the console is the ListBox that follows the BPQMAINWINDOW child
+    box = None
+    for i, (h, c, t) in enumerate(kids):
+        if c == "BPQMAINWINDOW" and t.startswith("BPQ32"):
+            box = next((h2 for h2, c2, _ in kids[i + 1:] if c2 == "ListBox"), None)
+            break
+    if not box:
+        return [], "could not find the console text inside the BPQ32 window"
+    send = u.SendMessageW
+    send.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    send.restype = ctypes.c_ssize_t
+    LB_GETTEXT, LB_GETTEXTLEN, LB_GETCOUNT = 0x0189, 0x018A, 0x018B
+    count = send(box, LB_GETCOUNT, 0, 0)
+    if count < 0:
+        return [], "the BPQ32 console did not answer"
+    out = []
+    for i in range(max(0, count - max_lines), count):
+        n = send(box, LB_GETTEXTLEN, i, 0)
+        if n < 0 or n > 4000:
+            continue
+        buf = ctypes.create_unicode_buffer(n + 2)
+        send(box, LB_GETTEXT, i, ctypes.addressof(buf))
+        out.append(buf.value.rstrip("\r\n"))
+    return out, ""
+
+
+def app_log_path(name):
+    """Where an app's terminal output is copied (Launch\\tee_run.py writes it)."""
+    import os
+    base = os.environ.get("LOCALAPPDATA") or str(Path.home())
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    return Path(base) / "live_console" / "apps" / (slug + ".log")
+
+
+_OUT_RE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\t(.*)$")
+
+
+def parse_output_lines(raw_lines):
+    """Lines of an app output log -> [{"t": epoch or None, "text": ...}]. tee_run.py
+    writes 'YYYY-MM-DD HH:MM:SS<TAB>text'; anything else is kept as plain text."""
+    out = []
+    for ln in raw_lines:
+        ln = ln.rstrip("\r\n")
+        m = _OUT_RE.match(ln)
+        if m:
+            try:
+                t = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"))
+            except (ValueError, OverflowError):
+                t = None
+            out.append({"t": t, "text": m.group(2)})
+        elif ln.strip():
+            out.append({"t": None, "text": ln})
+    return out
+
+
+def read_app_output(path, max_lines=150, max_bytes=80_000):
+    """Last lines of an app's output log. Returns (lines, note)."""
+    try:
+        size = path.stat().st_size
+        with open(path, "rb") as f:
+            if size > max_bytes:
+                f.seek(size - max_bytes)
+                f.readline()                    # drop the cut first line
+            data = f.read()
+    except FileNotFoundError:
+        return [], "No output copy yet. It starts the next time this app's terminal tab is (re)started."
+    except OSError as e:
+        log.warning("cannot read app output %s: %s", path, e)
+        return [], f"Could not read the output copy ({e})."
+    return parse_output_lines(data.decode("utf-8", "replace").splitlines()[-max_lines:]), ""
+
+
+def session_log_path(name):
+    """Where an app's per-user conversations are copied (node_tap.py in each app)."""
+    import os
+    base = os.environ.get("LOCALAPPDATA") or str(Path.home())
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    return Path(base) / "live_console" / "sessions" / (slug + ".jsonl")
+
+
+def read_session_events(path, max_bytes=1_500_000):
+    """Last events of an app's conversation log. Returns (events, error)."""
+    try:
+        size = path.stat().st_size
+        with open(path, "rb") as f:
+            if size > max_bytes:
+                f.seek(size - max_bytes)
+                f.readline()                    # drop the cut first line
+            data = f.read()
+    except FileNotFoundError:
+        return [], ""
+    except OSError as e:
+        log.warning("cannot read conversations %s: %s", path, e)
+        return [], f"Could not read the conversation log ({e})."
+    out = []
+    for ln in data.decode("utf-8", "replace").splitlines():
+        try:
+            e = json.loads(ln)
+        except ValueError:
+            continue                            # a half-written last line
+        if isinstance(e, dict) and "ev" in e:
+            out.append(e)
+    return out, ""
+
+
+def build_sessions(events, now, live_count=None):
+    """Group node_tap events into sessions: [{sid, who, start, end, last, n_in, n_out,
+    msgs:[{t, d, text}]}], live ones first (oldest first), then the most recent ended.
+    A session is ended by its 'close', by its app having been restarted since (its
+    process id is not the one in the newest 'start'), or, if the console sees no open
+    connection to the app at all, by 30 s of silence."""
+    sessions, cur_pid = {}, None
+    for e in events:
+        ev, sid = e.get("ev"), e.get("sid", "")
+        if ev == "start":
+            cur_pid = e.get("pid")
+            continue
+        t = float(e.get("t") or 0)
+        s = sessions.get(sid)
+        if s is None:
+            s = sessions[sid] = {"sid": sid, "who": "", "start": t, "end": None, "last": t,
+                                 "n_in": 0, "n_out": 0, "msgs": []}
+        s["last"] = max(s["last"], t)
+        if ev == "close":
+            s["end"] = t
+        elif ev == "who":
+            s["who"] = str(e.get("who", ""))[:24]
+            if s["msgs"] and s["msgs"][-1]["d"] == "in":
+                s["msgs"].pop()                 # that was the callsign line, not a command
+                s["n_in"] -= 1
+        elif ev in ("in", "out"):
+            text = str(e.get("text", ""))
+            s["n_" + ev] += 1
+            s["msgs"].append({"t": t, "d": ev, "text": text})
+    for s in sessions.values():
+        if s["end"] is None:
+            pid = s["sid"].split("-")[0]
+            if cur_pid is not None and pid != str(cur_pid):
+                s["end"] = s["last"]            # the app restarted: this call cannot still be open
+            elif live_count == 0 and now - s["last"] > 30:
+                s["end"] = s["last"]
+    live = sorted((s for s in sessions.values() if s["end"] is None), key=lambda s: s["start"])
+    ended = sorted((s for s in sessions.values() if s["end"] is not None), key=lambda s: -s["end"])
+    return live + ended[:30]
+
+
+def shape_messages(msgs, limit=400):
+    """Text of a session's messages ready for display: line ends made plain."""
+    out = []
+    for m in msgs[-limit:]:
+        text = m["text"].replace("\r\n", "\n").replace("\r", "\n")
+        if m["d"] == "in":
+            text = text.strip("\n")
+            if not text.strip():
+                continue
+        out.append({"t": m["t"], "d": m["d"], "text": text})
+    return out
+
+
 class HealthChecker(threading.Thread):
     """Process, listening-port and script checks for the indicator strip."""
 
@@ -2237,7 +2665,7 @@ class Handler(BaseHTTPRequestHandler):
             port = self.server.server_port
             host = (self.headers.get("Host") or "").lower()
             origin = (self.headers.get("Origin") or "").lower()
-            if path not in ("/api/focus", "/api/forward"):
+            if path not in ("/api/focus", "/api/forward", "/api/restart"):
                 self.send(404, b"not found", "text/plain")
             elif host not in ("127.0.0.1:%d" % port, "localhost:%d" % port) or \
                     (origin and origin not in ("http://127.0.0.1:%d" % port, "http://localhost:%d" % port)):
@@ -2247,6 +2675,11 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 n = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(min(n, 2000)) or b"{}")
+                if path == "/api/restart":
+                    label = str(body.get("name", ""))[:60]
+                    ok, msg = restart_item(label, self.cfg)
+                    self.send(200, json.dumps({"ok": ok, "msg": msg}).encode(), "application/json")
+                    return
                 if path == "/api/forward":
                     call = None if body.get("all") is True else str(body.get("call", ""))[:20]
                     if call is not None and not re.fullmatch(r"[A-Za-z0-9-]+", call):
@@ -2278,6 +2711,13 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/state":
                 body = json.dumps(self.state.snapshot()).encode()
                 self.send(200, body, "application/json")
+            elif path == "/api/panel":
+                q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                data = self.state.panel(q.get("name", [""])[0], q.get("sid", [""])[0] or None)
+                if data is None:
+                    self.send(404, b'{"ok": false, "msg": "no such panel"}', "application/json")
+                else:
+                    self.send(200, json.dumps(data).encode(), "application/json")
             elif path == "/api/mesh-node":
                 self.send(200, json.dumps(fetch_mesh_node(self.state.mesh_radio_url)).encode(),
                           "application/json")
@@ -2316,9 +2756,17 @@ def load_config(path=None):
     [beacons]    CALLSIGN = label: a login by this call at exactly hh:00:00 or
                  hh:30:00 UTC shows as the label (GrayBAT's beacon)
     [links]      Label = window:TITLE TEXT | wt:TERMINAL TAB TITLE | url:ADDRESS
+    [popovers]   Label (as in [links]) = frame:URL | console | app:NAME  -- a click
+                 opens a panel over the page instead (Shift-click keeps the
+                 [links] action). frame shows a page that allows framing,
+                 console is BPQ32's console window text, app:NAME is an
+                 [app:NAME] tile's status, sessions and terminal output.
     [processes]  Label = image name       shown individually
     [listeners]  Label = TCP port         helper apps, shown as "N of M"
     [scripts]    Label = text to find in a python process's command line
+    [restart]    Label (as in [processes]/[scripts]) = key of its terminal tab
+                 (Launch\tab_KEY.bat). Those items get a restart icon; the
+                 tab runs the program again in place (see restart_item).
     """
     cfg = configparser.ConfigParser(interpolation=None)
     cfg.optionxform = str                     # keep label capitalisation
@@ -2354,6 +2802,16 @@ def main():
         state.beacons = {k.upper(): v for k, v in cfg.items("beacons")}
     if cfg.has_section("links"):
         state.focus_links = dict(cfg.items("links"))
+    if cfg.has_section("restart"):
+        RESTARTABLE.clear()
+        RESTARTABLE.update({k: v.strip().lower() for k, v in cfg.items("restart")})
+    if cfg.has_section("popovers"):
+        state.popovers = {k: v.strip() for k, v in cfg.items("popovers")}
+        urls = sorted({v.partition(":")[2].strip() for v in state.popovers.values()
+                       if v.startswith("frame:")})
+        if urls:
+            me = cfg.getint("console", "port")
+            FrameChecker(state, urls, (f"http://127.0.0.1:{me}", f"http://localhost:{me}")).start()
     for sec in cfg.sections():                      # radios and apps first
         kind, _, name = sec.partition(":")
         name = name.strip()

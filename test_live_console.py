@@ -746,6 +746,79 @@ class BeaconLabel(unittest.TestCase):
         self.assertEqual(st.app_last["Node"]["who"], "N8FLA-12")
 
 
+class LateVaraLog(unittest.TestCase):
+    """2026-11-22 22:48: a live call to N5MDT-4 while the VARA HF box still showed
+    'Disconnected' as its newest line. VARA writes its log in batches (the
+    connect lines of 22:43 only appeared after the call ended at 22:46)."""
+
+    def setup_card(self):
+        st = lc.State()
+        st.own_base = "N4SFL"
+        card = lc.Card("p3", "VARA HF", "vara")
+        card.has_vara_log = True
+        return st, card
+
+    def texts(self, card):
+        return [e["text"] for e in card.feed]
+
+    def test_live_connect_shows_before_vara_writes_its_log(self):
+        st, card = self.setup_card()
+        now = time.time()
+        card.add_feed(now - 300, "", "Disconnected: sent 0 B, received 0 B, 00:00")      # the call before
+        lc.apply_driver_lines(st, card, [(now, "CONNECTED N4SFL-1 N5MDT-4 500")], replay=False)
+        self.assertEqual(card.state, "connected")
+        self.assertEqual(self.texts(card)[-1], "Connected to N5MDT-4 (500)")
+
+    def test_varas_own_lines_replace_the_stand_in_and_fall_in_time_order(self):
+        st, card = self.setup_card()
+        base = calendar.timegm((2026, 11, 23, 3, 48, 0))
+        card.add_feed(base - 60, "", "Disconnected: sent 0 B, received 0 B, 00:00")
+        lc.apply_driver_lines(st, card, [(base + 20, "CONNECTED N4SFL-1 N5MDT-4 500")], replay=False)
+        # VARA flushes its log when the call ends: calls, connect, then disconnect.
+        lc.apply_vara_lines(card, [
+            "2026-11-23 03:47:52    Connecting to N5MDT-4... 2/15",
+            "2026-11-23 03:48:09    Connecting to N5MDT-4... 8/15",
+            "2026-11-23 03:48:17    Connected to N5MDT-4  VARA HF v4.9.0",
+        ], replay=False)
+        t = self.texts(card)
+        self.assertEqual(sum("Connected to N5MDT-4" in x for x in t), 0)    # stand-in replaced, not doubled
+        self.assertEqual(sum("N5MDT-4 connected" in x for x in t), 1)
+        self.assertEqual(t[-1], "N5MDT-4 connected (VARA HF v4.9.0)")       # newest last
+        self.assertEqual([e["t"] for e in card.feed], sorted(e["t"] for e in card.feed))
+        self.assertEqual(card.state, "connected")
+
+    def test_stand_in_for_the_disconnect_is_replaced_too(self):
+        st, card = self.setup_card()
+        base = calendar.timegm((2026, 11, 23, 3, 49, 0))
+        lc.apply_driver_lines(st, card, [(base - 90, "CONNECTED N4SFL-1 N5MDT-4 500")], replay=False)
+        lc.apply_driver_lines(st, card, [(base, "DISCONNECTED")], replay=False)
+        self.assertIn("Disconnected from N5MDT-4", self.texts(card)[-1])
+        lc.apply_vara_lines(card, [
+            "2026-11-23 03:49:56    Disconnected      TX: 108 Bytes (Max: 61 bps)   RX: 72 Bytes (Max: 41 bps)   Session Time: 01:39"],
+            replay=False)
+        self.assertEqual(sum(x.startswith("Disconnected") for x in self.texts(card)), 1)
+        self.assertIn("sent 108 B", self.texts(card)[-1])
+
+    def test_replay_adds_no_stand_ins(self):
+        st, card = self.setup_card()
+        lc.apply_driver_lines(st, card, [(time.time() - 600, "CONNECTED K1AJD-7 N4SFL-1 500")], replay=True)
+        self.assertEqual(len(card.feed), 0)
+
+    def test_out_of_order_line_is_filed_by_time_and_a_full_feed_stays_bounded(self):
+        c = lc.Card("x", "x", "tail")
+        for t in (10, 20, 30):
+            c.add_feed(t, "", f"at {t}")
+        c.add_feed(25, "", "late 25")
+        self.assertEqual([e["text"] for e in c.feed], ["at 10", "at 20", "late 25", "at 30"])
+        small = lc.Card("y", "y", "tail")
+        small.feed = __import__("collections").deque(maxlen=3)
+        for t in (10, 20, 30):
+            small.add_feed(t, "", f"at {t}")
+        small.add_feed(5, "", "ancient")                      # older than everything kept: dropped
+        small.add_feed(25, "", "late 25")
+        self.assertEqual([e["text"] for e in small.feed], ["at 20", "late 25", "at 30"])
+
+
 class GatewayFilter(unittest.TestCase):
     def test_what_counts_as_gateway(self):
         dm_in = {"kind": "dm", "dir": "in", "text": "x"}
@@ -836,5 +909,195 @@ class MailForward(unittest.TestCase):
         self.assertFalse(st.forward_mail("K1AJD", self.fake_post([]))[0])
 
 
+class Popovers(unittest.TestCase):
+    ORIGINS = ("http://127.0.0.1:5998", "http://localhost:5998")
+
+    def test_frame_headers(self):
+        self.assertTrue(lc.frame_allowed({}, self.ORIGINS))                       # Dashboard, GrayBAT: no header
+        self.assertFalse(lc.frame_allowed({"X-Frame-Options": "DENY"}, self.ORIGINS))
+        self.assertFalse(lc.frame_allowed({"X-Frame-Options": "SAMEORIGIN"}, self.ORIGINS))
+        self.assertFalse(lc.frame_allowed({"Content-Security-Policy": "frame-ancestors 'none'"}, self.ORIGINS))
+        csp = "frame-ancestors http://127.0.0.1:5998 http://localhost:5998"
+        self.assertTrue(lc.frame_allowed({"Content-Security-Policy": csp}, self.ORIGINS))
+        only_one = {"Content-Security-Policy": "frame-ancestors http://127.0.0.1:5998"}
+        self.assertFalse(lc.frame_allowed(only_one, self.ORIGINS))                # page also opened as localhost
+
+    def test_console_line_colours(self):
+        self.assertEqual(lc.classify_console_line("Bad config record RADIO 1"), "warn")
+        self.assertEqual(lc.classify_console_line("Port description too long - Truncated"), "warn")
+        self.assertEqual(lc.classify_console_line("Connected to VARA TNC Port 3"), "ok")
+        self.assertEqual(lc.classify_console_line("Initialising Port 04     VARA Host 127.0.0.1 8302"), "rx")
+        self.assertEqual(lc.classify_console_line("Copyright (C) 2001-2025 John Wiseman G8BPQ"), "")
+
+    def test_output_log_lines(self):
+        rows = lc.parse_output_lines(["2026-11-22 23:00:01\t[MQTT] Connected rc=0\n", "\n",
+                                      "plain line with no stamp\n"])
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["text"], "[MQTT] Connected rc=0")
+        self.assertEqual(time.strftime("%H:%M:%S", time.localtime(rows[0]["t"])), "23:00:01")
+        self.assertIsNone(rows[1]["t"])
+
+    def test_output_log_missing_and_tail(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as d:
+            rows, note = lc.read_app_output(Path(d) / "nope.log")
+            self.assertEqual(rows, [])
+            self.assertIn("No output copy yet", note)
+            p = Path(d) / "a.log"
+            p.write_text("".join(f"2026-11-22 23:00:{i % 60:02d}\tline {i}\n" for i in range(400)), encoding="utf-8")
+            rows, note = lc.read_app_output(p, max_lines=5)
+            self.assertEqual([r["text"] for r in rows], [f"line {i}" for i in range(395, 400)])
+
+    def test_log_names_follow_app_names(self):
+        import os
+        from unittest import mock
+        with mock.patch.dict(os.environ, {"LOCALAPPDATA": r"C:\x"}):
+            self.assertEqual(lc.app_log_path("Repeater search").name, "repeater-search.log")   # tee_run.py name
+            self.assertEqual(lc.app_log_path("OffgridAI").name, "offgridai.log")
+
+    def test_clicks_open_a_popover_only_when_it_can(self):
+        st = lc.State()
+        st.focus_links = {"GrayBAT": "url:http://127.0.0.1:8082", "OpenAI app": "wt:OPENAI",
+                          "MeshCore bridge": "wt:MESHCORE", "Mail": "window:Mail Server"}
+        st.popovers = {"GrayBAT": "frame:http://127.0.0.1:8082", "OpenAI app": "app:OpenAI",
+                       "MeshCore bridge": "frame:http://127.0.0.1:8091", "BPQ32": "console"}
+        st.frame_ok = {"http://127.0.0.1:8082": True, "http://127.0.0.1:8091": False}
+        go = st.go_view()
+        self.assertEqual(go["GrayBAT"]["pop"], {"type": "frame", "src": "http://127.0.0.1:8082"})
+        self.assertEqual(go["OpenAI app"]["pop"], {"type": "app"})
+        self.assertNotIn("pop", go["MeshCore bridge"])         # bridge page refuses framing: old click kept
+        self.assertNotIn("pop", go["Mail"])
+        self.assertNotIn("BPQ32", go)                          # no [links] entry, so no popover
+        self.assertIsNone(st.panel("Mail"))
+
+    EVENTS = [
+        {"t": 1, "sid": "", "ev": "start", "pid": 10},
+        {"t": 100, "sid": "10-1", "ev": "open"},
+        {"t": 100, "sid": "10-1", "ev": "in", "text": "N8FLA\r\n"},
+        {"t": 100, "sid": "10-1", "ev": "who", "who": "N8FLA"},
+        {"t": 101, "sid": "10-1", "ev": "out", "text": "Weather...\r\n> "},
+        {"t": 105, "sid": "10-1", "ev": "in", "text": "48hr\r\n"},
+        {"t": 110, "sid": "10-2", "ev": "open"},
+        {"t": 110, "sid": "10-2", "ev": "in", "text": "K1AJD\r\n"},
+        {"t": 110, "sid": "10-2", "ev": "who", "who": "K1AJD"},
+        {"t": 120, "sid": "10-2", "ev": "close"},
+    ]
+
+    def test_sessions_live_first_callsign_line_dropped(self):
+        s = lc.build_sessions(self.EVENTS, now=130, live_count=1)
+        self.assertEqual([x["sid"] for x in s], ["10-1", "10-2"])         # live first, then ended
+        self.assertIsNone(s[0]["end"])
+        self.assertEqual(s[1]["end"], 120)
+        self.assertEqual([m["text"] for m in s[0]["msgs"]], ["Weather...\r\n> ", "48hr\r\n"])   # callsign not a command
+        self.assertEqual(s[0]["n_in"], 1)
+
+    def test_session_ends_when_app_restarted_or_nothing_connected(self):
+        restarted = self.EVENTS + [{"t": 200, "sid": "", "ev": "start", "pid": 11}]
+        self.assertEqual({x["sid"]: x["end"] is not None for x in lc.build_sessions(restarted, 210, 1)},
+                         {"10-1": True, "10-2": True})                    # new process: old call cannot be open
+        quiet = lc.build_sessions(self.EVENTS, now=500, live_count=0)       # BPQ shows no connection, 30 s silent
+        self.assertTrue(all(x["end"] is not None for x in quiet))
+        still = lc.build_sessions(self.EVENTS, now=500, live_count=1)       # a connection is open: keep it live
+        self.assertIsNone(still[0]["end"])
+
+    def test_messages_for_display(self):
+        out = lc.shape_messages([{"t": 1, "d": "out", "text": "a\r\nb\r> "}, {"t": 2, "d": "in", "text": "wx\r\n"},
+                                 {"t": 3, "d": "in", "text": "\r\n"}])
+        self.assertEqual([m["text"] for m in out], ["a\nb\n> ", "wx"])    # CR/CRLF -> newline; empty input dropped
+
+    def test_conversation_log_read(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "wx.jsonl"
+            p.write_text('{"t": 1, "sid": "1-1", "ev": "open"}\nnot json\n{"t": 2, "sid": "1-1", "ev": "in", "text": "x"}\n{"t": 3, "si',
+                         encoding="utf-8")
+            events, err = lc.read_session_events(p)
+            self.assertEqual([e["ev"] for e in events], ["open", "in"])    # junk and a half-written last line skipped
+            self.assertEqual(lc.read_session_events(Path(d) / "none.jsonl"), ([], ""))
+
+    def test_panel_lists_users_and_picks_conversation(self):
+        import json, os, tempfile
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"LOCALAPPDATA": d}):
+            p = lc.session_log_path("WX")
+            p.parent.mkdir(parents=True)
+            p.write_text("".join(json.dumps(e) + "\n" for e in self.EVENTS), encoding="utf-8")
+            st = lc.State()
+            st.apps = [{"name": "WX", "call": "N4SFL-18", "port": 63051, "health": "", "link": "WX app"}]
+            st.popovers = {"WX app": "app:WX"}
+            st.app_sessions = {"WX": 1}
+            data = st.panel("WX app")
+            self.assertEqual([s["who"] for s in data["sessions"]], ["N8FLA", "K1AJD"])
+            self.assertEqual(data["sel"], "10-1")                          # first live user
+            self.assertEqual(data["msgs"][-1]["text"], "48hr")
+            other = st.panel("WX app", "10-2")
+            self.assertEqual(other["sel"], "10-2")
+            self.assertEqual(other["msgs"], [])
+
+    def test_app_panel(self):
+        st = lc.State()
+        st.apps = [{"name": "OpenAI", "call": "N4SFL-16", "port": 7373, "health": "", "link": "OpenAI app"}]
+        st.popovers = {"OpenAI app": "app:OpenAI"}
+        conn = lc.Card("t-connections", "Connections", "tail")
+        conn.role = "connections"
+        conn.add_feed(100.0, "rx", "N8FLA \u2192 OpenAI (telnet)")
+        conn.add_feed(101.0, "rx", "N8FLA \u2192 WX (telnet)")
+        conn.add_feed(102.0, "ok", "OpenAI session opened by N8FLA (node)")
+        st.cards[conn.id] = conn
+        p = st.panel("OpenAI app")
+        self.assertEqual([e["text"] for e in p["activity"]],
+                         ["N8FLA \u2192 OpenAI (telnet)", "OpenAI session opened by N8FLA (node)"])
+        self.assertEqual(p["port"], 7373)
+        self.assertEqual(p["app"]["call"], "N4SFL-16")
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class RestartIcon(unittest.TestCase):
+    """The restart icon: only configured items, never a command built from the page."""
+
+    def setUp(self):
+        import configparser
+        self.cfg = configparser.ConfigParser(interpolation=None)
+        self.cfg.optionxform = str
+        self.cfg.read_dict({"scripts": {"SPOTS app": "bpq_spots.py"},
+                            "processes": {"Direwolf": "direwolf.exe", "Mail": "BPQMail.exe"},
+                            "restart": {"SPOTS app": "spots", "Direwolf": "direwolf"}})
+        lc.RESTARTABLE.clear()
+        lc.RESTARTABLE.update({"SPOTS app": "spots", "Direwolf": "direwolf"})
+        lc._restart_last.clear()
+
+    def tearDown(self):
+        lc.RESTARTABLE.clear()
+        lc._restart_last.clear()
+
+    def test_unlisted_item_is_refused(self):
+        ok, msg = lc.restart_item("Mail", self.cfg)
+        self.assertFalse(ok)
+        ok, msg = lc.restart_item("anything; calc.exe", self.cfg)
+        self.assertFalse(ok)
+
+    def test_repeat_within_gap_is_refused(self):
+        lc._restart_last["SPOTS app"] = time.time()
+        ok, msg = lc.restart_item("SPOTS app", self.cfg)
+        self.assertFalse(ok)
+        self.assertIn("moment ago", msg)
+
+    def test_card_and_app_carry_the_label(self):
+        c = lc.Card("p1", "VHF packet", "packet")
+        c.health_label = "Direwolf"
+        self.assertEqual(c.snap(time.time())["rs"], "Direwolf")
+        c.health_label = "Mail"
+        self.assertEqual(c.snap(time.time())["rs"], "")
+
+    def test_tab_scripts_loop_on_the_flag(self):
+        from pathlib import Path
+        launch = Path(__file__).resolve().parents[1] / "BPQ-Node" / "Launch"
+        for key in lc.RESTARTABLE.values():
+            text = (launch / ("tab_%s.bat" % key)).read_text(encoding="utf-8")
+            self.assertIn(":RUNAPP", text)
+            self.assertIn("live_console" + chr(92) + "restart" + chr(92) + key + ".flag", text)

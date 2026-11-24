@@ -11,21 +11,31 @@
   --bg:#eef1f5; --card:#ffffff; --card2:#f2f5f9; --line:#c9d2dd; --text:#101a26;
   --muted:#4f5d6e; --rx:#0a5fc2; --tx:#c0302a; --ok:#14833a; --warn:#946200;
   --err:#c0302a; --idle:#7c8898; --bar:#d8dfe8; --on-ok:#ffffff;
+  --edge:#b4c0cf; --accent:#0a6fb8; --lcd-bg:#0b1a28; --lcd:#6fd8ff;
+  --panelbg:var(--card); --panelglow:none; --pagebg:var(--bg);
 }
 @media (prefers-color-scheme: dark){
   :root:not([data-theme="light"]){
-    --bg:#070b11; --card:#0e1620; --card2:#152030; --line:#223245; --text:#e8eef6;
-    --muted:#8fa0b5; --rx:#4cc9f0; --tx:#ff8f87; --ok:#2ee36f; --warn:#ffb824;
-    --err:#ff5a5a; --idle:#617189; --bar:#1b2838; --on-ok:#04140a;
+    --bg:#050911; --card:#0a1220; --card2:#101c2e; --line:#1b2c42; --text:#e6eef8;
+    --muted:#8195ad; --rx:#4cc9f0; --tx:#ff8f87; --ok:#2ee36f; --warn:#ffb824;
+    --err:#ff5a5a; --idle:#5a6b82; --bar:#16243a; --on-ok:#04140a;
+    --edge:#1f3650; --accent:#4cc9f0; --lcd-bg:#030a12; --lcd:#5fd4ff;
+    --panelbg:linear-gradient(180deg,rgba(17,30,50,.95),rgba(8,15,27,.95));
+    --panelglow:inset 0 0 0 1px rgba(76,201,240,.07),0 0 22px rgba(76,201,240,.045);
+    --pagebg:radial-gradient(1100px 560px at 18% -8%,#0e2038 0%,transparent 62%),radial-gradient(900px 480px at 100% 0%,#0a2431 0%,transparent 58%),#050911;
   }
 }
 :root[data-theme="dark"]{
-  --bg:#070b11; --card:#0e1620; --card2:#152030; --line:#223245; --text:#e8eef6;
-  --muted:#8fa0b5; --rx:#4cc9f0; --tx:#ff8f87; --ok:#2ee36f; --warn:#ffb824;
-  --err:#ff5a5a; --idle:#617189; --bar:#1b2838; --on-ok:#04140a;
+  --bg:#050911; --card:#0a1220; --card2:#101c2e; --line:#1b2c42; --text:#e6eef8;
+  --muted:#8195ad; --rx:#4cc9f0; --tx:#ff8f87; --ok:#2ee36f; --warn:#ffb824;
+  --err:#ff5a5a; --idle:#5a6b82; --bar:#16243a; --on-ok:#04140a;
+  --edge:#1f3650; --accent:#4cc9f0; --lcd-bg:#030a12; --lcd:#5fd4ff;
+  --panelbg:linear-gradient(180deg,rgba(17,30,50,.95),rgba(8,15,27,.95));
+  --panelglow:inset 0 0 0 1px rgba(76,201,240,.07),0 0 22px rgba(76,201,240,.045);
+  --pagebg:radial-gradient(1100px 560px at 18% -8%,#0e2038 0%,transparent 62%),radial-gradient(900px 480px at 100% 0%,#0a2431 0%,transparent 58%),#050911;
 }
 *{box-sizing:border-box}
-html,body{margin:0;background:var(--bg);color:var(--text);
+html,body{margin:0;background:var(--pagebg);background-attachment:fixed;background-color:var(--bg);color:var(--text);
   font:17px/1.4 system-ui,"Segoe UI",Roboto,sans-serif;font-variant-numeric:tabular-nums}
 .mono{font-family:Consolas,ui-monospace,Menlo,monospace}
 /* The page fills the window: the middle column is split into two halves
@@ -38,8 +48,9 @@ main.col .grid{flex:1 1 0;min-height:260px;grid-auto-rows:1fr}
 .stack .panel{padding:8px 10px}
 .col{min-width:0}
 .stack{display:flex;flex-direction:column;gap:12px}
-.sum{padding:6px 18px;border-radius:999px;font-weight:700;letter-spacing:.07em;font-size:15px;
-  border:2px solid var(--ok);color:var(--ok);background:var(--card);text-transform:uppercase}
+.sum{padding:6px 18px;border-radius:999px;font-weight:700;letter-spacing:.14em;font-size:14px;
+  border:1.5px solid color-mix(in srgb,var(--ok) 70%,transparent);color:var(--ok);background:var(--panelbg);
+  box-shadow:var(--panelglow);text-transform:uppercase}
 .sum.bad{border-color:var(--err);color:var(--err)}
 .hdr-mid{flex:1;display:flex;justify-content:center}
 header{display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:10px}
@@ -50,9 +61,10 @@ h1 span{color:var(--muted);font-weight:400;font-size:20px;margin-left:10px}
 #utc{color:var(--muted);font-size:16px;font-family:Consolas,monospace}
 button{background:var(--card);color:var(--text);border:1px solid var(--line);border-radius:8px;
   padding:6px 14px;font-size:15px;cursor:pointer}
-h2{font-size:14px;letter-spacing:.16em;text-transform:uppercase;color:var(--muted);font-weight:700;margin:2px 2px 10px;
-  display:flex;align-items:center;gap:10px}
-h2::after{content:"";flex:1;height:1px;background:var(--line)}
+h2{font-size:12.5px;letter-spacing:.22em;text-transform:uppercase;color:var(--muted);font-weight:700;margin:2px 2px 10px;
+  display:flex;align-items:center;gap:9px}
+h2::before{content:"C6";color:var(--accent);font-size:10px;letter-spacing:0}
+h2::after{content:"";flex:1;height:1px;background:linear-gradient(90deg,var(--edge),transparent)}
 .col h2:not(:first-child){margin-top:22px}
 
 .link{cursor:pointer}
@@ -63,9 +75,9 @@ h2::after{content:"";flex:1;height:1px;background:var(--line)}
   border-radius:12px;padding:10px 14px;margin:8px 0;font-size:16px}
 
 /* generic panels with a state colour */
-.panel{border-radius:14px;border:2px solid var(--line);background:var(--card);padding:12px 14px;min-width:0;
-  display:flex;flex-direction:column;gap:8px}
-.panel.up{border-color:var(--ok)}
+.panel{position:relative;border-radius:12px;border:2px solid var(--edge);background:var(--panelbg);box-shadow:var(--panelglow);
+  padding:12px 14px;min-width:0;display:flex;flex-direction:column;gap:8px}
+.panel.up{border-color:var(--edge)}
 .panel.live{border-color:var(--ok);animation:pulseok 1.3s ease-in-out infinite}
 @keyframes pulseok{0%,100%{box-shadow:0 0 0 2px color-mix(in srgb,var(--ok) 35%,transparent)}
   50%{box-shadow:0 0 0 8px color-mix(in srgb,var(--ok) 60%,transparent)}}
@@ -100,19 +112,17 @@ h2::after{content:"";flex:1;height:1px;background:var(--line)}
 .meshdrop.menu{min-width:260px;padding:4px 0;white-space:normal;font-weight:400}
 .meshdrop.menu .item{cursor:pointer;padding:6px 14px;font-size:14.5px}
 .meshdrop.menu .item:hover{background:color-mix(in srgb,var(--rx) 18%,transparent)}
-.meshdrop.menu .item.armed{background:var(--err);color:var(--on-ok);font-weight:700}
 .meshdrop.menu .hint{padding:4px 14px 2px;white-space:normal}
 .fwd .row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:3px 0}
 .fwd .row+.row{border-top:1px solid var(--line)}
 .fwd button{padding:2px 12px;font-size:14px;border-color:var(--rx);color:var(--rx)}
-.fwd button.armed{background:var(--err);border-color:var(--err);color:var(--on-ok);font-weight:700}
 .fwd .hint{font-size:13px;color:var(--muted);margin-top:4px}
 .gwbtn{margin-left:10px;padding:1px 10px;font-size:13px;vertical-align:2px;font-weight:600}
 .gwbtn.on{background:var(--rx);border-color:var(--rx);color:#fff}
 .sub.inuse{color:var(--text);font-weight:700}
 .sub.dim{opacity:.8}
 .stopmsg{font-size:17px;font-weight:700;color:var(--err);letter-spacing:.03em;text-transform:uppercase}
-.panel.plain{border-color:var(--line)}
+.panel.plain{border-color:var(--edge)}
 .panel.rxflash{box-shadow:0 0 0 3px color-mix(in srgb,var(--rx) 50%,transparent)}
 .panel.txflash{box-shadow:0 0 0 3px color-mix(in srgb,var(--tx) 50%,transparent)}
 @keyframes pulse{50%{box-shadow:0 0 0 7px color-mix(in srgb,var(--warn) 40%,transparent)}}
@@ -121,7 +131,9 @@ h2::after{content:"";flex:1;height:1px;background:var(--line)}
 .nm small{color:var(--muted);font-weight:400;font-size:15px;margin-left:8px}
 .badge{font-size:15px;font-weight:700;padding:3px 12px;border-radius:8px;white-space:nowrap;
   background:var(--card2);color:var(--muted);letter-spacing:.03em}
-.badge.up,.badge.live{background:var(--ok);color:var(--on-ok)}
+.badge.live{background:var(--ok);color:var(--on-ok)}
+.badge.up{background:color-mix(in srgb,var(--ok) 12%,var(--card));color:var(--ok);
+  box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--ok) 38%,transparent)}
 .badge.ring{background:var(--warn);color:#2b1d00}
 .badge.down{background:var(--err);color:var(--on-ok)}
 .badge.rx{background:color-mix(in srgb,var(--rx) 30%,var(--card));color:var(--rx)}
@@ -131,9 +143,25 @@ h2::after{content:"";flex:1;height:1px;background:var(--line)}
 .kv{display:flex;justify-content:space-between;font-size:15px;color:var(--muted);gap:10px}
 .kv b{font-weight:600;color:var(--text);text-align:right}
 
+/* restart icon: bottom right of a box, quiet until pointed at */
+.rsbtn{position:absolute;right:7px;bottom:6px;min-width:22px;height:22px;padding:0;border:0;border-radius:11px;background:transparent;
+  color:var(--muted);opacity:.38;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:4px;
+  font:700 12px system-ui,sans-serif;letter-spacing:.02em;z-index:2}
+.panel:hover .rsbtn{opacity:.7}
+.rsbtn:hover{opacity:1;color:var(--accent)}
+.rsbtn svg{width:14px;height:14px;display:block}
+.rsbtn.armed{opacity:1;padding:0 9px;background:var(--warn);color:#2b1d00}
+.rsbtn.busy{opacity:1;color:var(--accent);cursor:default}
+.rsbtn.busy svg{animation:rsspin 1s linear infinite}
+@keyframes rsspin{to{transform:rotate(360deg)}}
+.hasrs .feed{padding-right:26px}
+
 /* radios */
 .freq{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
-.freq .f{font-size:32px;font-weight:700;font-family:Consolas,ui-monospace,monospace;line-height:1.05}
+.freq .f{font-size:30px;font-weight:700;font-family:Consolas,ui-monospace,monospace;line-height:1.1;
+  background:var(--lcd-bg);color:var(--lcd);padding:2px 10px;border-radius:6px;letter-spacing:.04em;
+  text-shadow:0 0 8px color-mix(in srgb,var(--lcd) 55%,transparent);
+  box-shadow:inset 0 1px 4px rgba(0,0,0,.65),0 0 0 1px color-mix(in srgb,var(--lcd) 22%,transparent)}
 .freq .u{font-size:14px;color:var(--muted)}
 .freq .m{font-size:18px;font-weight:700;margin-left:2px}
 .src{font-size:13px;color:var(--muted)} .src.radio{color:var(--ok)} .src.bpq{color:var(--err)}
@@ -145,8 +173,10 @@ h2::after{content:"";flex:1;height:1px;background:var(--line)}
 .big .dir{color:var(--muted);font-size:17px} .big .el{margin-left:auto;font-size:30px;font-family:Consolas,monospace;font-weight:600}
 .meter{display:grid;grid-template-columns:78px 1fr 118px;gap:10px;align-items:center;font-size:16px;color:var(--muted)}
 .meter .v{text-align:right;color:var(--text);font-family:Consolas,monospace;font-size:20px;font-weight:600}
-.bar{height:18px;border-radius:9px;background:var(--bar);overflow:hidden}
-.bar>div{height:100%;border-radius:9px;transition:width .6s ease,background .6s}
+.bar{height:16px;border-radius:3px;background:var(--bar);overflow:hidden;
+  -webkit-mask-image:repeating-linear-gradient(90deg,#000 0 7px,transparent 7px 9px);
+  mask-image:repeating-linear-gradient(90deg,#000 0 7px,transparent 7px 9px)}
+.bar>div{height:100%;border-radius:0;transition:width .6s ease,background .6s}
 svg.spark{width:100%;height:54px;display:block;background:var(--card2);border-radius:10px}
 .feed{font:15px/1.55 Consolas,ui-monospace,monospace;color:var(--muted);border-top:1px solid var(--line);
   padding-top:6px;margin-top:2px;flex:1 1 0;min-height:6.6em;overflow:hidden}
@@ -174,6 +204,48 @@ details.panel[open] summary{margin-bottom:6px}
 #toast{position:fixed;right:18px;bottom:18px;background:var(--card);border:2px solid var(--line);border-radius:10px;
   padding:10px 16px;font-size:16px;opacity:0;transition:opacity .25s;pointer-events:none;max-width:420px}
 #toast.show{opacity:1} #toast.bad{border-color:var(--err)}
+
+/* popover: a big panel over the page. Click the dark area, press Esc, or use the X to close. */
+#pop{position:fixed;inset:0;z-index:50;background:rgba(10,16,24,.55);display:flex;align-items:center;justify-content:center}
+#pop[hidden]{display:none}
+.popbox{width:min(94vw,1900px);height:90vh;background:var(--card);border:3px solid var(--ok);border-radius:16px;
+  display:flex;flex-direction:column;overflow:hidden;box-shadow:0 10px 40px rgba(0,0,0,.45)}
+.popbox.warn{border-color:var(--warn)} .popbox.bad{border-color:var(--err)}
+.pophd{display:flex;align-items:center;gap:14px;padding:10px 16px;border-bottom:1px solid var(--line)}
+.poptitle{font-size:26px;font-weight:700} .popsub{color:var(--muted);font-size:16px;flex:1}
+.pophd button{font-size:16px;padding:6px 14px}
+.pophd .x{font-size:24px;line-height:1;padding:2px 12px;font-weight:700}
+.popbody{flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden}
+.popbody iframe{flex:1;border:0;width:100%;background:#fff}
+.popcols{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr);gap:14px;padding:12px 16px}
+.popcols.one{grid-template-columns:minmax(0,1fr)}
+@media(max-width:1100px){.popcols{grid-template-columns:minmax(0,1fr)}}
+.pane{display:flex;flex-direction:column;min-height:0;min-width:0;border:2px solid var(--line);border-radius:12px;padding:10px 14px}
+.pane.out{border-color:var(--rx)} .pane.act{border-color:var(--ok)}
+.pane h3{margin:0 0 6px;font-size:15px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted)}
+.plines{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;font:17px/1.5 Consolas,ui-monospace,monospace;color:var(--text)}
+.plines div{white-space:pre-wrap;overflow-wrap:anywhere}
+.plines .t{color:var(--muted);margin-right:12px}
+.plines .ok{color:var(--ok);font-weight:600} .plines .warn{color:var(--warn);font-weight:600}
+.plines .err{color:var(--err)} .plines .rx{color:var(--rx)} .plines .tx{color:var(--tx)}
+.plines .none{color:var(--muted);font-family:inherit;font-style:italic}
+.appgrid{grid-template-columns:minmax(260px,1fr) minmax(0,3fr)}
+.ulist{flex:1;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:8px}
+.ulist h4{margin:6px 0 0;font-size:13px;letter-spacing:.1em;text-transform:uppercase;color:var(--muted)}
+.ulist .none{color:var(--muted);font-style:italic;font-size:16px}
+button.user{display:flex;flex-direction:column;align-items:flex-start;gap:2px;text-align:left;width:100%;
+  padding:8px 12px;border:2px solid var(--line);border-radius:10px;background:var(--card);color:var(--text);font-size:15px}
+button.user b{font-size:19px;font-family:Consolas,ui-monospace,monospace}
+button.user span{color:var(--muted);font-size:14px}
+button.user.live{border-color:var(--ok)} button.user.live b::before{content:"\25CF ";color:var(--ok)}
+button.user.sel{background:color-mix(in srgb,var(--rx) 14%,var(--card));border-color:var(--rx)}
+.tabs{display:flex;gap:8px;margin-bottom:8px}
+.tab{padding:4px 14px;font-size:15px;border-radius:8px}
+.tab.on{background:var(--rx);border-color:var(--rx);color:#fff}
+.plines.conv{white-space:pre-wrap;overflow-wrap:anywhere}
+.plines.conv .o{color:var(--text)} .plines.conv .u{color:var(--rx);font-weight:700}
+.popfacts{display:flex;flex-wrap:wrap;gap:6px 26px;padding:10px 16px 0;font-size:17px}
+.popfacts span{color:var(--muted)} .popfacts b{color:var(--text);margin-left:6px}
 </style>
 </head>
 <body>
@@ -210,6 +282,18 @@ details.panel[open] summary{margin-bottom:6px}
   </div>
 </div>
 <div id="toast"></div>
+<div id="pop" hidden>
+  <div class="popbox" id="popbox" role="dialog" aria-modal="true" aria-labelledby="poptitle">
+    <div class="pophd">
+      <span class="poptitle" id="poptitle"></span>
+      <span class="badge" id="popbadge"></span>
+      <span class="popsub" id="popsub"></span>
+      <button type="button" id="popopen"></button>
+      <button type="button" class="x" id="popclose" title="Close (Esc)" aria-label="Close">&times;</button>
+    </div>
+    <div class="popbody" id="popbody"></div>
+  </div>
+</div>
 <script>
 "use strict";
 var $ = function(id){ return document.getElementById(id); };
@@ -267,22 +351,189 @@ function toast(msg, bad){
   var t = $("toast"); t.textContent = msg; t.className = "show" + (bad ? " bad" : "");
   clearTimeout(toastTimer); toastTimer = setTimeout(function(){ t.className = ""; }, 3500);
 }
+/* The old click: open the page in a new tab, or bring the window / terminal tab forward. */
+function openLink(label, g){
+  if (g.kind === "url"){ window.open(g.href, "_blank", "noopener"); return; }
+  fetch("/api/focus", {method: "POST", headers: {"Content-Type": "application/json"},
+                       body: JSON.stringify({name: label})})
+    .then(function(r){ return r.json(); })
+    .then(function(j){ toast(label + ": " + j.msg, !j.ok); })
+    .catch(function(){ toast("Could not reach the console server", true); });
+}
 function linkable(node, label){
   var g = label && GO[label];
   if (!g) return node;
   node.classList.add("link");
-  node.title = g.kind === "url" ? "Open " + g.href : "Bring the " + label + " window to the front";
+  var old = g.kind === "url" ? "open " + g.href + " in a new tab" : "bring its window to the front";
+  node.title = g.pop ? "Open " + label + " here. Shift-click: " + old : old.charAt(0).toUpperCase() + old.slice(1);
   node.addEventListener("click", function(ev){
     ev.stopPropagation();
-    if (g.kind === "url"){ window.open(g.href, "_blank", "noopener"); return; }
-    fetch("/api/focus", {method: "POST", headers: {"Content-Type": "application/json"},
-                         body: JSON.stringify({name: label})})
-      .then(function(r){ return r.json(); })
-      .then(function(j){ toast(j.ok ? label + ": " + j.msg : label + ": " + j.msg, !j.ok); })
-      .catch(function(){ toast("Could not reach the console server", true); });
+    var cur = GO[label] || g;                 // the page may have learned more since this tile was drawn
+    if (cur.pop && !ev.shiftKey){ openPop(label); return; }
+    openLink(label, cur);
   });
   return node;
 }
+
+/* ---- popover: a panel over the page (a page in a frame, BPQ32's console, or an app's activity) ---- */
+var pop = {label: null, timer: null, key: "", sel: "", tab: "conv", keyU: "", keyC: ""};
+function closePop(){
+  clearInterval(pop.timer); pop.timer = null; pop.label = null;
+  $("popbody").replaceChildren();               // also stops a framed page
+  $("pop").hidden = true;
+}
+function openPop(label){
+  var g = GO[label];
+  if (!g || !g.pop) return;
+  closePop();
+  pop.label = label; pop.key = ""; pop.sel = ""; pop.tab = "conv"; pop.keyU = ""; pop.keyC = "";
+  $("poptitle").textContent = label;
+  $("popbadge").textContent = ""; $("popbadge").className = "badge";
+  $("popsub").textContent = "";
+  $("popbox").className = "popbox";
+  $("popopen").textContent = g.kind === "url" ? "Open in new tab" : "Go to its window";
+  $("popopen").onclick = function(){ openLink(label, GO[label] || g); };
+  $("pop").hidden = false;
+  if (g.pop.type === "frame"){
+    var f = el("iframe"); f.src = g.pop.src; f.title = label;
+    $("popsub").textContent = g.pop.src;
+    $("popbody").appendChild(f);
+  } else {
+    refreshPop();
+    pop.timer = setInterval(refreshPop, 2000);
+  }
+}
+function popLines(host, rows, none){
+  var atEnd = host.scrollHeight - host.scrollTop - host.clientHeight < 30, keep = host.scrollTop;
+  host.replaceChildren();
+  if (!rows.length) host.appendChild(el("div", "none", none));
+  rows.forEach(function(r){
+    var d = el("div", r.cls || "");
+    if (r.t) d.appendChild(el("span", "t", stamp(r.t)));
+    d.appendChild(document.createTextNode(r.text));
+    host.appendChild(d);
+  });
+  host.scrollTop = atEnd ? host.scrollHeight : keep;
+}
+function popPane(cls, title, none){
+  var p = el("div", "pane " + cls); p.appendChild(el("h3", "", title));
+  var l = el("div", "plines"); p.appendChild(l); p._lines = l; p._none = none;
+  return p;
+}
+function paintPop(label, d){
+  var body = $("popbody"), box = $("popbox");
+  if (d.title === "BPQ32 console"){
+    var key = JSON.stringify(d);
+    if (!body.firstChild){
+      var cols = el("div", "popcols one"), pane = popPane("out", "Text of BPQ32's console window, read live", "");
+      cols.appendChild(pane); body.appendChild(cols);
+    }
+    var host = body.querySelector(".plines");
+    box.className = "popbox" + (d.ok ? "" : " warn");
+    $("popsub").textContent = d.ok ? d.lines.length + " lines" : "";
+    if (key !== pop.key){ pop.key = key; popLines(host, d.ok ? d.lines : [], d.ok ? "The console is empty." : "Cannot read it: " + d.msg + "."); }
+    return;
+  }
+  var a = d.app, mode = a.up === false ? "down" : a.sessions > 0 ? "live" : "up";
+  box.className = "popbox" + (mode === "down" ? " bad" : "");
+  $("popbadge").className = "badge " + mode;
+  $("popbadge").textContent = mode === "down" ? "DOWN" : mode === "live" ? "IN USE" + (a.sessions > 1 ? " ×" + a.sessions : "") : "UP";
+  paintApp(d, a, mode);
+}
+
+/* An app's popover: who is using it (one button per user, live ones first) and, for the
+   user picked, their conversation with the app as it happens. */
+function sessName(s, n){ return s.who || ("Caller " + n); }
+function paintApp(d, a, mode){
+  var body = $("popbody");
+  if (!body.querySelector(".appgrid")){
+    body.replaceChildren();
+    var facts = el("div", "popfacts"); facts.id = "popfacts";
+    var grid = el("div", "popcols appgrid");
+    var left = el("div", "pane act"); left.appendChild(el("h3", "", "Users"));
+    var ulist = el("div", "ulist"); ulist.id = "ulist"; left.appendChild(ulist);
+    var right = el("div", "pane out");
+    var tabs = el("div", "tabs");
+    var t1 = el("button", "tab", "Conversation"), t2 = el("button", "tab", "App terminal");
+    t1.type = t2.type = "button"; t1.id = "tab-conv"; t2.id = "tab-term";
+    t1.addEventListener("click", function(){ pop.tab = "conv"; pop.key = ""; refreshPop(); });
+    t2.addEventListener("click", function(){ pop.tab = "term"; pop.key = ""; refreshPop(); });
+    tabs.appendChild(t1); tabs.appendChild(t2); right.appendChild(tabs);
+    var ttl = el("h3", "", ""); ttl.id = "convtitle"; right.appendChild(ttl);
+    var conv = el("div", "plines conv"); conv.id = "convbox"; right.appendChild(conv);
+    grid.appendChild(left); grid.appendChild(right);
+    body.appendChild(facts); body.appendChild(grid);
+  }
+  var facts = $("popfacts");
+  facts.replaceChildren();
+  function fact(l, v){ if (v === "" || v === null || v === undefined) return;
+    var s = el("div"); s.appendChild(el("span", "", l)); s.appendChild(el("b", "", v)); facts.appendChild(s); }
+  fact("BPQ call", a.call); fact("Port", d.port);
+  fact("Now", a.sessions > 0 ? "In use by " + (a.who.length ? a.who.join(", ") : "someone") : (a.up === false ? "Not running" : a.doing || "Idle"));
+  if (a.last) fact("Last used", a.last.who + (a.last.mode && a.last.mode !== "now" ? " (" + a.last.mode + ")" : "") + ", " + ago(a.last.t));
+
+  /* users */
+  pop.sel = d.sel;
+  var ul = $("ulist"), keyU = JSON.stringify([d.sessions, d.sel, Math.floor(d.now / 15)]);
+  if (keyU !== pop.keyU){
+    pop.keyU = keyU;
+    ul.replaceChildren();
+    var n = 0, shownEarlier = false;
+    if (!d.sessions.length)
+      ul.appendChild(el("div", "none", d.tapped ? "Nobody has connected since this app was restarted."
+        : "Nothing recorded yet. This app copies its users' conversations only after its terminal tab is restarted."));
+    d.sessions.forEach(function(s){
+      n++;
+      if (s.end !== null && !shownEarlier){ shownEarlier = true; ul.appendChild(el("h4", "", "Earlier")); }
+      if (s.end === null && n === 1) ul.appendChild(el("h4", "", "Connected now"));
+      var b = el("button", "user" + (s.end === null ? " live" : "") + (s.sid === d.sel ? " sel" : ""));
+      b.type = "button";
+      b.appendChild(el("b", "", sessName(s, n)));
+      b.appendChild(el("span", "", (s.end === null ? "since " + clock12(s.start, false) : stamp(s.start, false) + " · " + dur(s.end - s.start)) +
+        " · " + s.n_in + " typed"));
+      b.addEventListener("click", function(){ pop.sel = s.sid; pop.tab = "conv"; pop.key = ""; refreshPop(); });
+      ul.appendChild(b);
+    });
+  }
+
+  /* right side: conversation or the app's own terminal */
+  var tab = pop.tab || "conv";
+  $("tab-conv").className = "tab" + (tab === "conv" ? " on" : "");
+  $("tab-term").className = "tab" + (tab === "term" ? " on" : "");
+  var box = $("convbox");
+  var cur = d.sessions.filter(function(s){ return s.sid === d.sel; })[0], idx = d.sessions.indexOf(cur) + 1;
+  if (tab === "term"){
+    $("convtitle").textContent = "What the app prints in its own terminal tab";
+    var keyT = "T" + JSON.stringify([d.output, d.output_note]);
+    if (keyT !== pop.keyC){ pop.keyC = keyT; box.classList.remove("conv"); popLines(box, d.output, d.output_note || "Nothing printed yet."); }
+    return;
+  }
+  box.classList.add("conv");
+  $("convtitle").textContent = cur ? "Conversation with " + sessName(cur, idx) + (cur.end === null ? " — live" : " — ended " + stamp(cur.end, false)) : "Conversation";
+  var keyC = "C" + JSON.stringify([d.sel, d.msgs.length, d.msgs.length ? d.msgs[d.msgs.length - 1].t : 0, cur ? cur.end : 0]);
+  if (keyC === pop.keyC) return;
+  pop.keyC = keyC;
+  var atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 40, keep = box.scrollTop;
+  box.replaceChildren();
+  if (!d.msgs.length) box.appendChild(el("div", "none", cur ? "Nothing said yet." : "Pick a user on the left."));
+  d.msgs.forEach(function(m){
+    var sp = el("span", m.d === "in" ? "u" : "o", m.d === "in" ? m.text + "\n" : m.text);
+    sp.title = stamp(m.t);
+    box.appendChild(sp);
+  });
+  box.scrollTop = atEnd ? box.scrollHeight : keep;
+}
+function refreshPop(){
+  var label = pop.label;
+  if (!label) return;
+  fetch("/api/panel?name=" + encodeURIComponent(label) + (pop.sel ? "&sid=" + encodeURIComponent(pop.sel) : ""), {cache: "no-store"})
+    .then(function(r){ if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
+    .then(function(d){ if (pop.label === label) paintPop(label, d); })
+    .catch(function(e){ console.error("panel failed", e); if (pop.label === label) $("popsub").textContent = "Lost contact with the console server."; });
+}
+$("popclose").addEventListener("click", closePop);
+$("pop").addEventListener("click", function(ev){ if (ev.target === $("pop")) closePop(); });
+document.addEventListener("keydown", function(ev){ if (ev.key === "Escape" && pop.label) closePop(); });
 
 /* ---- theme: auto (system), light or dark ---- */
 var themePref = "auto";
@@ -504,18 +755,11 @@ function gatewayButton(){
   });
   return b;
 }
-/* Envelope for mail waiting to forward. Click it to list the stations with mail
-   and start forwarding to one of them, or to all. Starting asks twice (the button
-   turns red and must be clicked again within 6 s) because it keys the radio. */
-var mailOpen = false, armed = null, armTimer = null;
+/* Envelope for mail waiting to forward. Click it to list the stations with mail;
+   one click on Forward starts forwarding to that station (or to all of them). */
+var mailOpen = false;
 function repaintNow(){ sig = {}; if (lastState) paint(lastState); }
 function startForward(key){
-  if (armed !== key){
-    armed = key; clearTimeout(armTimer);
-    armTimer = setTimeout(function(){ armed = null; repaintNow(); }, 6000);
-    repaintNow(); return;
-  }
-  armed = null; clearTimeout(armTimer); repaintNow();
   fetch("/api/forward", {method: "POST", headers: {"Content-Type": "application/json"},
                          body: JSON.stringify(key === "*" ? {all: true} : {call: key})})
     .then(function(r){ return r.json(); })
@@ -525,9 +769,9 @@ function startForward(key){
 function forwardBox(queue){
   var box = el("div", "meshdrop fwd menu"), msgs = queue.reduce(function(a, q){ return a + q.n; }, 0);
   function row(label, key, text){
-    var r = el("div", "row item" + (armed === key ? " armed" : ""));
-    r.addEventListener("click", function(ev){ ev.stopPropagation(); startForward(key); });
-    r.appendChild(el("span", "", armed === key ? label + " - click again to start" : label));
+    var r = el("div", "row item");
+    r.addEventListener("click", function(ev){ ev.stopPropagation(); mailOpen = false; repaintNow(); startForward(key); });
+    r.appendChild(el("span", "", label));
     box.appendChild(r);
   }
   if (queue.length > 1)
@@ -557,7 +801,7 @@ function envelopeIcon(queue){
   w.appendChild(s); w.appendChild(el("span", "", String(total)));
   w.addEventListener("click", function(ev){
     ev.stopPropagation(); ev.preventDefault();
-    mailOpen = !mailOpen; armed = null; repaintNow();
+    mailOpen = !mailOpen; repaintNow();
   });
   var wrap = el("span", "peoplewrap envwrap"); wrap.appendChild(w);
   if (mailOpen) wrap.appendChild(forwardBox(queue));
@@ -603,7 +847,6 @@ function buildCard(c, now, st){
   var b = badgeFor(c, mode, now, st), hd = el("div", "hd");
   var nm = el("div", "nm", c.name);
   if (c.modem && !c.mesh_users) nm.appendChild(el("small", "", c.modem));
-  if (c.mesh_users) nm.appendChild(infoIcon());
   linkable(nm, c.link);
   if (c.link && GO[c.link]) nm.classList.add("go");
   var lk = lockIcon(c, now); if (lk) nm.appendChild(lk);
@@ -716,6 +959,7 @@ function buildCard(c, now, st){
   if (!feed.childNodes.length)
     feed.appendChild(el("div", "", onlyGw && c.feed.length ? "No gateway activity yet." : "Nothing yet."));
   node.appendChild(feed);
+  if (c.rs){ node.classList.add("hasrs"); node.appendChild(restartBtn(c.rs, "")); }
   return node;
 }
 
@@ -744,6 +988,46 @@ function renderCards(st){
       if (!seen[n.getAttribute("data-id")]) host.removeChild(n);
     });
   });
+}
+
+/* ---- restart icon ----
+   Bottom right of a box. First click arms it ("Restart?" for 5 s), second click
+   restarts that program inside its own terminal tab (the tab stays open). The
+   armed / restarting state lives here, not in the box, because boxes are rebuilt
+   as the page refreshes. */
+var RS_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg>';
+var rsArmed = {label: "", until: 0}, rsBusy = {};
+function rsPaint(b, label, warn){
+  var now = Date.now();
+  if (rsBusy[label] && now < rsBusy[label]){ b.className = "rsbtn busy"; b.innerHTML = RS_ICON; b.title = "Restarting " + label + "…"; return; }
+  if (rsArmed.label === label && now < rsArmed.until){
+    b.className = "rsbtn armed"; b.textContent = warn ? "Restart? in use" : "Restart?";
+    b.title = "Click again to restart " + label + " in its own tab" + (warn ? " (" + warn + ")" : ""); return;
+  }
+  b.className = "rsbtn"; b.innerHTML = RS_ICON; b.title = "Restart " + label + " (two clicks)";
+}
+function restartBtn(label, warn){
+  var b = el("button"); b.type = "button";
+  rsPaint(b, label, warn);
+  b.addEventListener("click", function(ev){
+    ev.stopPropagation();
+    var now = Date.now();
+    if (rsBusy[label] && now < rsBusy[label]) return;
+    if (rsArmed.label === label && now < rsArmed.until){
+      rsArmed = {label: "", until: 0};
+      rsBusy[label] = now + 12000; rsPaint(b, label, warn);
+      setTimeout(function(){ rsPaint(b, label, warn); }, 12100);
+      fetch("/api/restart", {method: "POST", headers: {"Content-Type": "application/json"},
+                             body: JSON.stringify({name: label})})
+        .then(function(r){ return r.json(); })
+        .then(function(j){ toast(j.msg, !j.ok); if (!j.ok){ delete rsBusy[label]; rsPaint(b, label, warn); } })
+        .catch(function(){ delete rsBusy[label]; rsPaint(b, label, warn); toast("Could not reach the console server", true); });
+      return;
+    }
+    rsArmed = {label: label, until: now + 5000}; rsPaint(b, label, warn);
+    setTimeout(function(){ if (rsArmed.label === label) rsArmed = {label: "", until: 0}; rsPaint(b, label, warn); }, 5100);
+  });
+  return b;
 }
 
 /* ---- radios ---- */
@@ -817,6 +1101,7 @@ function renderApps(st){
     }
     if (a.sessions === 0 && last)
       n.appendChild(el("div", "sub dim", "Last used by " + last.who + (last.mode && last.mode !== "now" ? " (" + last.mode + ")" : "") + ", " + ago(last.t)));
+    if (a.rs){ n.classList.add("hasrs"); n.appendChild(restartBtn(a.rs, a.sessions > 0 ? a.sessions + " in use" : "")); }
     host.appendChild(n);
   });
 }
