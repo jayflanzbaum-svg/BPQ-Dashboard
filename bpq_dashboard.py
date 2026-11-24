@@ -3456,6 +3456,10 @@ function toggleTheme(){{
   map.removeLayer(tl); map.removeLayer(tlab);
   tl=L.tileLayer(isDark?TDARK:TLIGHT,TOPTS).addTo(map);
   tlab=L.tileLayer(isDark?LDARK:LLIGHT,LOPTS).addTo(map);
+  // Remember the choice: the page auto-reloads on new log data and would
+  // otherwise snap back to light.
+  try {{ localStorage.setItem('bpq-theme', isDark?'dark':'light'); }}
+  catch(e) {{ console.warn('Could not save theme choice', e); }}
 }}
 
 // ── Unreachable-banner Retry button ──────────────────────────────────────────
@@ -4167,6 +4171,12 @@ async function saveSettings() {{
 // keeps the selected range across the auto-reloads triggered by new log
 // data (see below) instead of always snapping back to Today.
 sortDaily(document.querySelector('#daily-table th.sort[data-col="0"]'));
+(function restoreTheme() {{
+  let saved = null;
+  try {{ saved = localStorage.getItem('bpq-theme'); }}
+  catch(e) {{ console.warn('Could not read saved theme', e); }}
+  if(saved === 'dark' && !document.body.classList.contains('dark')) toggleTheme();
+}})();
 (function restoreDateFilter() {{
   let state = null;
   try {{ state = JSON.parse(localStorage.getItem('df-state')); }} catch(e) {{}}
