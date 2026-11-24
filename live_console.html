@@ -95,14 +95,6 @@ h2::after{content:"";flex:1;height:1px;background:linear-gradient(90deg,var(--ed
 .people:hover,.people.open{border-color:var(--rx)} .people.on{color:var(--ok)}
 .peoplewrap{position:relative;display:inline-block}
 .peoplewrap .people{margin-left:0}
-.peoplewrap.info{margin-left:8px}
-.infobtn{width:20px;height:20px;border-radius:50%;border:1.5px solid var(--muted);background:none;color:var(--muted);
-  font:italic 700 13px Georgia,serif;line-height:1;cursor:pointer;padding:0;vertical-align:2px}
-.infobtn:hover,.infobtn.open{color:var(--rx);border-color:var(--rx)}
-.meshdrop.node{min-width:270px;font-weight:400;font-size:13.5px;left:auto;right:auto;white-space:normal}
-.meshdrop.node .kv{display:flex;justify-content:space-between;gap:14px}
-.meshdrop.node .kv b{font-weight:600;text-align:right}
-.meshdrop.node h4{margin:6px 0 2px;font-size:12px;letter-spacing:.05em;text-transform:uppercase;color:var(--muted)}
 .meshdrop{position:absolute;top:100%;left:0;z-index:20;margin-top:4px;min-width:130px;background:var(--card);
   border:1px solid var(--rx);border-radius:8px;padding:5px 10px;font-size:14px;font-weight:600;line-height:1.5;
   white-space:nowrap;box-shadow:0 4px 14px rgba(0,0,0,.3);color:var(--text)}
@@ -316,7 +308,8 @@ function clock12(t, withSec){
   var mm = ("0" + d.getMinutes()).slice(-2), ss = ("0" + d.getSeconds()).slice(-2);
   return h + ":" + mm + (withSec === false ? "" : ":" + ss) + " " + ap;
 }
-/* Time of day for today, with the date for anything earlier: "yesterday 9:23 pm", "Nov 12, 9:23 pm" */
+/* Time of day for today; "yesterday 9:23 pm" only while it is under 24 hours old;
+   anything older than 24 hours carries its date: "Nov 12, 9:23 pm" */
 var MON = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
 function stamp(t, withSec){
   var d = new Date(t * 1000), n = new Date(nowS() * 1000);
@@ -324,7 +317,7 @@ function stamp(t, withSec){
                          new Date(d.getFullYear(), d.getMonth(), d.getDate())) / 86400000);
   var tm = clock12(t, withSec);
   if (days <= 0) return tm;
-  if (days === 1) return "yesterday " + tm;
+  if (days === 1 && nowS() - t < 86400) return "yesterday " + tm;
   return MON[d.getMonth()] + " " + d.getDate() + ", " + tm;
 }
 function ago(t){
@@ -655,9 +648,10 @@ function lockIcon(c, now){
   w.appendChild(s);
   return w;
 }
-/* Person icon with a count of the MeshCore users active now; click for who. */
-var meshOpen = false;
-function peopleIcon(users){
+/* Person icon with a count of the users connected now; click for who. Used by the
+   MeshCore bridge, Mail and Chat boxes alike. `key` remembers which dropdown is open. */
+var peopleOpen = {};
+function peopleIcon(users, key, what, nobody){
   var NS = "http://www.w3.org/2000/svg", s = document.createElementNS(NS, "svg");
   s.setAttribute("viewBox", "0 0 24 24"); s.setAttribute("width", "22"); s.setAttribute("height", "22");
   var c = document.createElementNS(NS, "circle");
@@ -665,75 +659,24 @@ function peopleIcon(users){
   var b = document.createElementNS(NS, "path");
   b.setAttribute("d", "M4 21c0-4.4 3.6-7 8-7s8 2.6 8 7z"); b.setAttribute("fill", "currentColor");
   s.appendChild(c); s.appendChild(b);
-  var w = el("button", "people" + (users.length ? " on" : "") + (meshOpen ? " open" : ""));
+  var isOpen = !!peopleOpen[key];
+  var w = el("button", "people" + (users.length ? " on" : "") + (isOpen ? " open" : ""));
   w.type = "button";
-  w.title = "MeshCore users active now (click to show who)";
+  w.title = what + " active now (click to show who)";
   w.appendChild(s); w.appendChild(el("span", "", String(users.length)));
   var wrap = el("span", "peoplewrap"); wrap.appendChild(w);
-  if (meshOpen) wrap.appendChild(whoBox(users));
+  if (isOpen) wrap.appendChild(whoBox(users, nobody));
   w.addEventListener("click", function(ev){
     ev.stopPropagation(); ev.preventDefault();
-    meshOpen = !meshOpen; sig = {};
+    peopleOpen[key] = !peopleOpen[key]; sig = {};
     if (lastState) paint(lastState);
   });
   return wrap;
 }
-/* (i) icon on the MeshCore card: stats of the radio itself. */
-var meshInfoOpen = false, meshInfo = null;
-function loadMeshInfo(){
-  fetch("/api/mesh-node", {cache: "no-store"}).then(function(r){ return r.json(); }).then(function(d){
-    meshInfo = d;
-    if (meshInfoOpen){ sig = {}; if (lastState) paint(lastState); }
-  }).catch(function(e){ meshInfo = {ok: false, error: String(e)}; });
-}
-setInterval(function(){ if (meshInfoOpen) loadMeshInfo(); }, 10000);
-function infoIcon(){
-  var w = el("span", "peoplewrap info"), b = el("button", "infobtn" + (meshInfoOpen ? " open" : ""), "i");
-  b.type = "button"; b.title = "Stats for this radio";
-  b.addEventListener("click", function(ev){
-    ev.stopPropagation(); ev.preventDefault();
-    meshInfoOpen = !meshInfoOpen;
-    if (meshInfoOpen){ meshInfo = null; loadMeshInfo(); }
-    sig = {}; if (lastState) paint(lastState);
-  });
-  w.appendChild(b);
-  if (meshInfoOpen) w.appendChild(nodeBox());
-  return w;
-}
-function nodeBox(){
-  var box = el("div", "meshdrop node"), d = meshInfo;
-  if (!d){ box.textContent = "Reading the radio…"; return box; }
-  if (!d.ok){ box.textContent = "Could not read the radio: " + (d.error || "unknown"); return box; }
-  function row(l, v){ var r = el("div", "kv"); r.appendChild(el("span", "", l)); r.appendChild(el("b", "", String(v))); box.appendChild(r); }
-  function head(t){ box.appendChild(el("h4", "", t)); }
-  var s = d.state.self || {}, dev = d.state.device || {}, st = d.stats || {};
-  var core = st.core || {}, rad = st.radio || {}, pk = st.packets || {};
-  function hms(x){ x = Math.round(x); var h = Math.floor(x / 3600), m = Math.floor(x % 3600 / 60);
-    return (h ? h + " h " : "") + m + " min"; }
-  head("Node");
-  row("Name", s.name || "?");
-  row("Model", (dev.model || "?") + (dev.ver ? " " + dev.ver : ""));
-  if (s.public_key) row("Node ID", s.public_key.slice(0, 8).toUpperCase());
-  row("Port", d.state.connected ? (d.state.port || "") + " connected" : "not connected");
-  if (core.uptime_secs !== undefined) row("Uptime", hms(core.uptime_secs));
-  if (core.battery_mv) row("Battery", (core.battery_mv / 1000).toFixed(2) + " V");
-  head("Radio");
-  if (s.radio_freq) row("Frequency", s.radio_freq + " MHz");
-  if (s.radio_bw) row("Bandwidth / SF / CR", s.radio_bw + " kHz / " + s.radio_sf + " / " + s.radio_cr);
-  if (s.tx_power !== undefined) row("TX power", s.tx_power + " dBm");
-  if (rad.noise_floor !== undefined) row("Noise floor", rad.noise_floor + " dBm");
-  if (rad.last_rssi !== undefined) row("Last heard", rad.last_rssi + " dBm, SNR " + rad.last_snr + " dB");
-  if (rad.tx_air_secs !== undefined) row("Airtime", "TX " + rad.tx_air_secs + " s, RX " + rad.rx_air_secs + " s");
-  head("Packets");
-  if (pk.recv !== undefined) row("Received", pk.recv + " (" + pk.recv_errors + " errors)");
-  if (pk.sent !== undefined) row("Sent", pk.sent + " (" + pk.flood_tx + " flood, " + pk.direct_tx + " direct)");
-  if (core.errors !== undefined) row("Radio errors / queue", core.errors + " / " + core.queue_len);
-  return box;
-}
-function whoBox(users){
+function whoBox(users, nobody){
   var calls = users.filter(function(u){ return !u.guest; }).map(function(u){ return u.label; });
   var guests = users.length - calls.length, box = el("div", "meshdrop");
-  if (!users.length){ box.textContent = "Nobody is using the bridge right now."; return box; }
+  if (!users.length){ box.textContent = nobody; return box; }
   calls.forEach(function(x){ box.appendChild(el("div", "", x)); });
   if (guests) box.appendChild(el("div", "", guests + (guests === 1 ? " guest" : " guests")));
   return box;
@@ -828,10 +771,8 @@ function badgeFor(c, mode, now, st){
     if (c.last_rx_t && now - c.last_rx_t < 3) return {text: "RECEIVING", cls: "rx"};
     return {text: "UP", cls: "up"};
   }
-  if (c.role === "mail" && st.mail.sessions.length)
-    return {text: "LIVE · " + st.mail.sessions.length + " connected", cls: "live"};
-  if (c.role === "chat" && st.chat.sessions.length)
-    return {text: "LIVE · " + st.chat.sessions.length + " connected", cls: "live"};
+  if (c.role === "mail" && st.mail.sessions.length) return {text: "LIVE", cls: "live"};
+  if (c.role === "chat" && st.chat.sessions.length) return {text: "LIVE", cls: "live"};
   if (c.state === "connected") return {text: "LIVE", cls: "live"};
   if (c.state === "incoming") return {text: "INCOMING CALL", cls: "ring"};
   if (c.state === "calling" && c.calling) return {text: "CALLING " + c.calling.peer + " " + c.calling.attempt + "/" + c.calling.of, cls: "ring"};
@@ -851,7 +792,10 @@ function buildCard(c, now, st){
   if (c.link && GO[c.link]) nm.classList.add("go");
   var lk = lockIcon(c, now); if (lk) nm.appendChild(lk);
   if (c.role === "mail" && st.mail.queue && st.mail.queue.length) nm.appendChild(envelopeIcon(st.mail.queue));
-  if (c.mesh_users) nm.appendChild(peopleIcon(c.mesh_users));
+  function sessionUsers(list){ return list.map(function(x){ return {label: x, guest: false}; }); }
+  if (c.mesh_users) nm.appendChild(peopleIcon(c.mesh_users, "mesh", "MeshCore users", "Nobody is using the bridge right now."));
+  if (c.role === "mail") nm.appendChild(peopleIcon(sessionUsers(st.mail.sessions), "mail", "Mail users", "Nobody is connected to the BBS right now."));
+  if (c.role === "chat") nm.appendChild(peopleIcon(sessionUsers(st.chat.sessions), "chat", "Chat users", "Nobody is in Chat right now."));
   if (c.mesh_users) nm.appendChild(gatewayButton());
   hd.appendChild(nm);
   if (b.text) hd.appendChild(el("span", "badge " + b.cls, b.text));
@@ -913,10 +857,7 @@ function buildCard(c, now, st){
     var cn = st.mail.counters, parts = [];
     Object.keys(cn).forEach(function(k){ parts.push(k.toLowerCase() + " " + cn[k]); });
     if (parts.length) node.appendChild(el("div", "last", parts.join(" · ")));
-    st.mail.sessions.forEach(function(x){ node.appendChild(el("div", "last", "Connected: " + x)); });
   }
-  if (c.role === "chat")
-    st.chat.sessions.forEach(function(x){ node.appendChild(el("div", "last", "Connected: " + x)); });
 
   if ((c.kind === "vara" || c.kind === "tail") && c.state === "idle" && c.role !== "mail" && c.role !== "connections"){
     var ls = c.last_session;

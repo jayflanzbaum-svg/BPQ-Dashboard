@@ -54,6 +54,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 log = logging.getLogger("liveconsole")
 
+CALLSIGN_LINE = re.compile(r"[A-Z0-9]{1,3}[0-9][A-Z0-9]{0,3}[A-Z](?:-\d{1,2})?")
 RESTARTABLE = {}         # health label -> terminal tab key, from live_console.cfg [restart]
 RESTART_GAP = 20         # seconds before the same item may be restarted again
 _restart_last = {}
@@ -345,13 +346,31 @@ def base_call(call):
 _CHAT_ROW_RE = re.compile(r"<tr><td[^>]*id=cell_\d+>([^<]*)</td>((?:<td>[^<]*</td>)*)</tr>", re.I)
 
 
-def parse_chat_status(page):
-    """BPQChat's /Chat/ChatStatus stream table: one row per stream, the first
-    cell reads 'Idle' when nobody is on it. Returns {"sessions": [text]}."""
-    sessions = []
+_CHAT_USER_RE = re.compile(r"<tr><td>([^<]*)</td><td>([^<]*)</td><td>([^<]*)</td><td>([^<]*)</td>"
+                           r"<td>([^<]*)</td><td>([^<]*)</td></tr>", re.I)
+
+
+def parse_chat_status(page, local_node=""):
+    """BPQChat's /Chat/ChatStatus page. Returns {"sessions": [text]}, who is in chat.
+
+    Two tables list people. The stream table (one row per connection stream, first
+    cell 'Idle' when free) only shows callers who connected straight to BPQChat; a
+    caller who joins through the node (a MeshCore guest, a node user typing CHAT)
+    stays 'Idle' there and appears only in the users table (Callsign, Node, Name,
+    Topic, Idle, QTH). Both are read. If local_node is given, users whose Node is a
+    different chat node (people linked in from elsewhere) are not counted."""
+    sessions, calls = [], set()
+    users_html = page.split('<div id="users">', 1)[-1].split('<div id="links">', 1)[0] \
+        if '<div id="users">' in page else ""
+    for call, node, name, topic, _idle, _qth in _CHAT_USER_RE.findall(users_html):
+        call, node, topic = (html.unescape(x).strip() for x in (call, node, topic))
+        if not call or (local_node and node.upper() != local_node.upper()):
+            continue
+        calls.add(call.upper())
+        sessions.append(" ".join(x for x in (call, topic) if x))
     for first, rest in _CHAT_ROW_RE.findall(page):
         user = html.unescape(first).strip()
-        if user and user.lower() != "idle":
+        if user and user.lower() != "idle" and user.upper() not in calls:
             cells = [html.unescape(c).strip() for c in re.findall(r"<td>([^<]*)</td>", rest)]
             sessions.append(" ".join([user] + [c for c in cells if c]))
     return {"sessions": sessions}
@@ -1002,6 +1021,7 @@ class State:
         self.rig = {}
         self.rig_name = ""
         self.rig_ports = []          # BPQ ports that share the rig
+        self.chat_node = ""          # this node's chat alias: only its users count as connected
         self.health = {}             # name -> {"ok", "group", "detail"}
         self.users = []
         self.links = []
@@ -1017,7 +1037,6 @@ class State:
         self.scripts_text = ""       # command lines of running python scripts, lower case
         self.mesh_active = {}        # MeshCore session name -> last message time
         self.mesh_calls = {}         # MeshCore session name -> callsign it acts as
-        self.mesh_radio_url = ""     # the bridge's radio web page (for node stats)
         self.mesh_guest = set()      # MeshCore session names that are guests (no callsign)
         self.mesh_kp = {}            # MeshCore session name -> radio key prefix (DM sessions)
         self.mesh_since = {}         # MeshCore session name -> when this stretch of activity began
@@ -1115,6 +1134,7 @@ class State:
         with self.lock:
             for c in self.cards.values():
                 c.expire(now)
+            self.derive_packet_interlock(now)
             hm = {k: v["ok"] for k, v in self.health.items()}
             hwhy = {k: v["why"] for k, v in self.health.items() if v.get("why")}
             cards = [c.snap(now, hm, hwhy) for c in sorted(self.cards.values(), key=lambda c: c.order)]
@@ -1128,6 +1148,23 @@ class State:
                     "mail": dict(self.mail, queue=self.mail_queue),
                     "chat": self.chat,
                     "sources": [s.snap(now) for s in self.sources.values()]}
+
+    def derive_packet_interlock(self, now):
+        """A packet port (the UZ7HO / Soundmodem port) on a shared radio is interlocked
+        while another port on that radio is in a call. BPQ32 does not say so itself:
+        only the VARA and Data2G status pages carry 'TNC State Interlocked', the
+        UZ7HO page has no such line, so the console works it out from the radio's
+        port list (the same INTERLOCK group in BPQ32.cfg). Caller holds the lock."""
+        for r in self.radios:
+            members = [c for c in self.cards.values() if c.port in r["ports"]]
+            for c in members:
+                if c.kind == "vara":
+                    continue                      # these read it from BPQ32's own page
+                inter = any(o is not c and o.state in ("connected", "incoming", "calling")
+                            for o in members)
+                if c.interlocked and not inter:
+                    c.unlocked_t = now            # just went from interlocked to free
+                c.interlocked = inter
 
     def radio_view(self, now, cards):
         """One entry per radio: frequency, up/down, and whether it is in a call."""
@@ -1253,34 +1290,6 @@ class State:
         """The k MeshCore users most recently active, as callsigns, or
         'Guest' where the bridge knows no callsign."""
         return [u["label"] for u in self.mesh_users(now)[:k]]
-
-
-_mesh_node_cache = {"t": 0.0, "url": "", "data": None}
-
-
-def fetch_mesh_node(base, max_age=8.0):
-    """Stats of the MeshCore radio itself, read from the bridge's own radio page
-    (read-only GETs /api/state and /api/stats; the browser cannot ask it
-    directly). Cached for a few seconds so an open dropdown does not hammer the
-    radio's serial line. Never raises: failures come back as {"ok": False}."""
-    now = time.time()
-    c = _mesh_node_cache
-    if c["data"] is not None and c["url"] == base and now - c["t"] < max_age:
-        return c["data"]
-    if not base:
-        return {"ok": False, "error": "no radio_web address in live_console.cfg"}
-    try:
-        st = json.loads(http_get(base.rstrip("/") + "/api/state", 8))
-        sx = json.loads(http_get(base.rstrip("/") + "/api/stats", 15))
-        data = {"ok": True, "t": now, "state": {k: st.get(k) for k in ("connected", "port", "device", "self")},
-                "stats": sx}
-        keep = ("name", "public_key", "tx_power", "radio_freq", "radio_bw", "radio_sf", "radio_cr")
-        data["state"]["self"] = {k: v for k, v in (st.get("self") or {}).items() if k in keep}
-    except Exception as e:
-        log.warning("MeshCore radio stats from %s failed: %s", base, e)
-        data = {"ok": False, "error": f"{type(e).__name__}: {e}"}
-    c.update({"t": now, "url": base, "data": data})
-    return data
 
 
 # ───────────────────────────── collectors ───────────────────────────────────
@@ -1696,7 +1705,7 @@ class BpqPoller(threading.Thread):
         with self.state.lock:
             self.state.mail = mail
         try:
-            chat = parse_chat_status(http_get(self.url + "/Chat/ChatStatus"))
+            chat = parse_chat_status(http_get(self.url + "/Chat/ChatStatus"), self.state.chat_node)
             self.src_chat.good()
         except Exception as e:
             self.src_chat.bad(e)
@@ -2040,6 +2049,12 @@ class NetWatcher(threading.Thread):
                 self.src.bad(e)
             time.sleep(3)
 
+    @staticmethod
+    def tap_who(name, n, now):
+        """Callsigns of the live sessions the app itself recorded (node_tap)."""
+        events, _ = read_session_events(session_log_path(name))
+        return [s["who"] for s in build_sessions(events, now, n) if s["end"] is None and s["who"]]
+
     def once(self):
         ports = {a["port"]: a["name"] for a in self.state.apps if a.get("port")}
         if not ports:
@@ -2064,7 +2079,9 @@ class NetWatcher(threading.Thread):
                 if n_mesh:
                     who += [f"{w} (MeshCore)" for w in self.state.mesh_who(now, n_mesh)] or ["a MeshCore user"]
                 if "bpq" in kinds:
-                    calls = sorted({u.get("Call", "") for u in self.state.users if u.get("Call")})
+                    # Only people attached to THIS app. The node's user list holds everyone on
+                    # the node (a Winlink gateway caller is not using an app), so it is not used.
+                    calls = self.tap_who(name, n, now)
                     who += [f"{c} (node)" for c in calls] or ["a node user"]
                 who += [k for k in kinds if k not in ("mesh", "bpq")]
                 self.state.app_who[name] = who
@@ -2232,6 +2249,31 @@ def find_window(substring, wins, wt_titles=None, cls=None):
     return None
 
 
+def find_hidden_window(substring):
+    """A window BPQ32 has hidden in the notification area (BPQChat does this):
+    not visible, but still a top-level window owned by the program. Returns
+    (handle, title) of the first whose title contains substring, or None."""
+    ctypes, wintypes, u = _user32()
+    found = []
+    sub = substring.lower()
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def cb(h, _):
+        if not u.IsWindowVisible(h):
+            n = u.GetWindowTextLengthW(h)
+            if n:
+                title = ctypes.create_unicode_buffer(n + 1)
+                u.GetWindowTextW(h, title, n + 1)
+                cls = ctypes.create_unicode_buffer(256)
+                u.GetClassNameW(h, cls, 256)
+                if cls.value == "BPQMailChat" and sub in title.value.lower():
+                    found.append((h, title.value))
+        return True
+
+    u.EnumWindows(cb, 0)
+    return found[0] if found else None
+
+
 def focus_action(action, cfg):
     """Carry out one configured link action. Returns (ok, message)."""
     kind, _, arg = action.partition(":")
@@ -2239,6 +2281,13 @@ def focus_action(action, cfg):
     if kind == "window":
         hit = find_window(arg, wins)
         if not hit:
+            # BPQChat lives in the notification area while minimised: its window is
+            # hidden, so it is not in the visible list. Bring it back.
+            hidden = find_hidden_window(arg)
+            if hidden:
+                _, _, u = _user32()
+                u.ShowWindow(hidden[0], 9)           # SW_RESTORE
+                return raise_window(hidden[0]), "restored " + hidden[1][:60]
             return False, f"no window with '{arg}' in its title is open"
         return raise_window(hit[0]), "raised " + hit[1][:60]
     if kind == "wt":
@@ -2258,8 +2307,10 @@ def focus_action(action, cfg):
 
 
 def restart_flag_dir():
-    base = os.environ.get("LOCALAPPDATA") or str(Path.home())
-    return Path(base) / "live_console" / "restart"
+    """Where the restart flags go. Not under %LOCALAPPDATA%: Claude Code (an MSIX
+    app) redirects writes there for every process it starts, so a flag written
+    there is invisible to the terminal tabs. The tab scripts hard-code this path."""
+    return HERE / "restart_flags"
 
 
 def restart_item(label, cfg):
@@ -2535,6 +2586,17 @@ def build_sessions(events, now, live_count=None):
             s["n_" + ev] += 1
             s["msgs"].append({"t": t, "d": ev, "text": text})
     for s in sessions.values():
+        if not s["who"]:
+            for i, m in enumerate(s["msgs"]):
+                if m["d"] != "in" or not m["text"].strip():
+                    continue
+                first = m["text"].strip().upper()
+                if CALLSIGN_LINE.fullmatch(first):
+                    s["who"] = first            # BPQ's first line to an app is the caller's call
+                    del s["msgs"][i]
+                    s["n_in"] -= 1
+                break                           # only the first thing the caller typed counts
+    for s in sessions.values():
         if s["end"] is None:
             pid = s["sid"].split("-")[0]
             if cur_pid is not None and pid != str(cur_pid):
@@ -2718,9 +2780,6 @@ class Handler(BaseHTTPRequestHandler):
                     self.send(404, b'{"ok": false, "msg": "no such panel"}', "application/json")
                 else:
                     self.send(200, json.dumps(data).encode(), "application/json")
-            elif path == "/api/mesh-node":
-                self.send(200, json.dumps(fetch_mesh_node(self.state.mesh_radio_url)).encode(),
-                          "application/json")
             elif path in ("/", "/index.html"):
                 # Read per request so page edits show up on a browser refresh.
                 self.send(200, (HERE / "live_console.html").read_bytes(),
@@ -2794,6 +2853,7 @@ def main():
 
     cfg = load_config()
     state = State()
+    state.chat_node = cfg.get("console", "chat_node", fallback="").strip()
     state.rig_name = cfg.get("console", "rig_name")
     state.rig_ports = [int(x) for x in re.findall(r"\d+", cfg.get("console", "rig_ports", fallback=""))]
     if cfg.has_section("calls"):
@@ -2853,7 +2913,6 @@ def main():
         state.cards[card.id] = card
         if kind == "tail":
             msgs = cfg.get(sec, "messages", fallback="").strip()
-            state.mesh_radio_url = cfg.get(sec, "radio_web", fallback="").strip()
             MeshFollower(state, card, cfg.get(sec, "path"), skip_traffic=bool(msgs)).start()
             if msgs:
                 gwc = cfg.get(sec, "gateway_channel", fallback="").strip()

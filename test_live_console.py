@@ -7,6 +7,7 @@ shape, the MeshCore bridge log, and the Mail status page.
 import calendar
 import time
 import unittest
+from unittest import mock
 
 import live_console as lc
 
@@ -331,6 +332,18 @@ class ChatAndMesh(unittest.TestCase):
         self.assertEqual(len(got), 1)
         self.assertTrue(got[0].startswith("N8FLA") and "General" in got[0])
 
+    def test_chat_user_through_the_node_counts_as_connected(self):
+        # Live capture 2026-11-23 21:44: a MeshCore guest in chat leaves every stream
+        # 'Idle' and appears only in the users table.
+        page = (CHAT_IDLE + '<div id="users"><table><tbody><tr><th>Callsign</th></tr>'
+                '<tr><td>N8FLA</td><td>SFLCHT</td><td>Jason</td><td>General</td><td>12</td>'
+                '<td>Delray Beach,FL</td></tr>'
+                '<tr><td>K1ABC</td><td>OTHER</td><td>Al</td><td>General</td><td>3</td><td>Far, ST</td></tr>'
+                '</tbody></table></div><div id="links"></div>')
+        self.assertEqual(lc.parse_chat_status(page, "SFLCHT"), {"sessions": ["N8FLA General"]})
+        self.assertEqual(len(lc.parse_chat_status(page)["sessions"]), 2)      # no local node set: everyone
+        self.assertEqual(lc.parse_chat_status(CHAT_IDLE, "SFLCHT"), {"sessions": []})
+
     def test_mesh_messages(self):
         out = {"t": 1.0, "dir": "out", "kind": "dm", "peer": "05df63593866", "name": "N8FLA-TDeck2",
                "ch": None, "text": "*Connected to Live Spots*\nBAND/SPOTS\n80m/154", "acked": True}
@@ -437,6 +450,28 @@ class RadioAndApps(unittest.TestCase):
         self.assertIsNone(lc.find_window("live console", wins))          # never our own tab
         self.assertEqual(lc.find_window("", wins, ["DIREWOLF", "HAMLIB"], "CASCADIA_HOSTING_WINDOW_CLASS")[0], 4)
         self.assertIsNone(lc.find_window("nothing here", wins))
+
+    def test_window_link_restores_a_window_hidden_in_the_tray(self):
+        # BPQChat hides its window in the notification area when minimised, so it is
+        # not in the visible list; the Chat link must still bring it back.
+        calls = []
+
+        class FakeUser32:
+            def ShowWindow(self, h, how): calls.append(("show", h, how))
+
+        with mock.patch.object(lc, "list_windows", return_value=[(1, "x", "something else")]), \
+             mock.patch.object(lc, "find_hidden_window", return_value=(77, "G8BPQ Chat Server Version 6")), \
+             mock.patch.object(lc, "_user32", return_value=(None, None, FakeUser32())), \
+             mock.patch.object(lc, "raise_window", return_value=True) as rw:
+            ok, msg = lc.focus_action("window:Chat Server", None)
+        self.assertTrue(ok)
+        self.assertIn("restored", msg)
+        self.assertEqual(calls, [("show", 77, 9)])
+        rw.assert_called_once_with(77)
+        with mock.patch.object(lc, "list_windows", return_value=[]), \
+             mock.patch.object(lc, "find_hidden_window", return_value=None):
+            ok, msg = lc.focus_action("window:Chat Server", None)
+        self.assertFalse(ok)
 
 
 class AgwFrames(unittest.TestCase):
@@ -1100,4 +1135,89 @@ class RestartIcon(unittest.TestCase):
         for key in lc.RESTARTABLE.values():
             text = (launch / ("tab_%s.bat" % key)).read_text(encoding="utf-8")
             self.assertIn(":RUNAPP", text)
-            self.assertIn("live_console" + chr(92) + "restart" + chr(92) + key + ".flag", text)
+            self.assertIn(str(lc.restart_flag_dir() / (key + ".flag")).lower(), text.lower())   # script and console agree on the path
+
+
+class CallerFromFirstLine(unittest.TestCase):
+    """BPQ sends the caller's call as the first line to an app; apps that do not log a
+    'who' event (OffgridAI, OpenAI) still get the call as the session's name."""
+
+    EV = [
+        {"t": 1, "sid": "9-1", "ev": "open"},
+        {"t": 1, "sid": "9-1", "ev": "out", "text": "Welcome to OFFGRIDAI.\r\n"},
+        {"t": 2, "sid": "9-1", "ev": "in", "text": "K1HRS\r"},
+        {"t": 2, "sid": "9-1", "ev": "in", "text": "\n"},
+        {"t": 3, "sid": "9-1", "ev": "in", "text": "3\r"},
+        {"t": 4, "sid": "9-1", "ev": "close"},
+    ]
+
+    def test_first_line_names_the_session_and_is_not_a_command(self):
+        s = lc.build_sessions(self.EV, 10)[0]
+        self.assertEqual(s["who"], "K1HRS")
+        self.assertEqual([m["text"] for m in s["msgs"] if m["d"] == "in" and m["text"].strip()], ["3\r"])
+
+    def test_ordinary_first_line_is_left_alone(self):
+        ev = [dict(e) for e in self.EV]
+        ev[2]["text"] = "how long should a halfway be\r"
+        s = lc.build_sessions(ev, 10)[0]
+        self.assertEqual(s["who"], "")
+
+    def test_who_event_wins(self):
+        ev = self.EV[:2] + [{"t": 2, "sid": "9-1", "ev": "who", "who": "N8FLA"}] + self.EV[2:]
+        s = lc.build_sessions(ev, 10)[0]
+        self.assertEqual(s["who"], "N8FLA")
+
+    def test_tap_who_lists_only_live_sessions_of_that_app(self):
+        import tempfile, os
+        from pathlib import Path
+        ev = [{"t": 1, "sid": "9-1", "ev": "open"}, {"t": 2, "sid": "9-1", "ev": "in", "text": "K1HRS\r"},
+              {"t": 3, "sid": "9-1", "ev": "close"},
+              {"t": 5, "sid": "9-2", "ev": "open"}, {"t": 6, "sid": "9-2", "ev": "in", "text": "N8FLA\r"}]
+        with tempfile.TemporaryDirectory() as d:
+            old = os.environ.get("LOCALAPPDATA")
+            os.environ["LOCALAPPDATA"] = d
+            try:
+                path = lc.session_log_path("OffgridAI")
+                path.parent.mkdir(parents=True)
+                import json
+                path.write_text("\n".join(json.dumps(e) for e in ev), encoding="utf-8")
+                self.assertEqual(lc.NetWatcher.tap_who("OffgridAI", 1, 7), ["N8FLA"])
+            finally:
+                if old is None:
+                    del os.environ["LOCALAPPDATA"]
+                else:
+                    os.environ["LOCALAPPDATA"] = old
+
+
+class PacketInterlock(unittest.TestCase):
+    """The Soundmodem (packet) box shows Interlocked while another port on the radio is in a call."""
+
+    def make(self):
+        st = lc.State()
+        st.radios.append({"name": "FT-991A", "ports": [2, 3, 5]})
+        vara = lc.Card("p3", "VARA HF", "vara"); vara.port = 3
+        pkt = lc.Card("p2", "HF packet 300 bd", "packet"); pkt.port = 2
+        other = lc.Card("p1", "VHF packet", "packet"); other.port = 1     # another radio
+        for c in (vara, pkt, other):
+            st.cards[c.id] = c
+        return st, vara, pkt, other
+
+    def test_packet_port_locks_while_vara_is_in_a_call(self):
+        st, vara, pkt, other = self.make()
+        st.derive_packet_interlock(100)
+        self.assertFalse(pkt.interlocked)
+        vara.state = "connected"
+        st.derive_packet_interlock(101)
+        self.assertTrue(pkt.interlocked)
+        self.assertFalse(other.interlocked)               # VHF port is on another radio
+        self.assertFalse(vara.interlocked)                # VARA reads its own from BPQ32
+        vara.state = "idle"
+        st.derive_packet_interlock(130)
+        self.assertFalse(pkt.interlocked)
+        self.assertEqual(pkt.unlocked_t, 130)              # shows the crossed-out lock for a while
+
+    def test_ringing_counts_too(self):
+        st, vara, pkt, other = self.make()
+        vara.state = "incoming"
+        st.derive_packet_interlock(5)
+        self.assertTrue(pkt.interlocked)
