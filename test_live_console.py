@@ -302,6 +302,34 @@ class InterlockAndScan(unittest.TestCase):
         by = {c["id"]: c for c in snap["cards"]}
         self.assertEqual((by["p2"]["held_by"], by["p3"]["interlocked"]), ("N8FLA-12", True))
 
+    def test_packet_port_is_interlocked_while_another_port_holds_a_session(self):
+        # 2026-11-24: a BBS session stuck on VARA HF (port 3) held the radio; BPQ showed
+        # Interlocked on ports 2 and 5, the console only on port 5.
+        st = self._state()
+        st.cards["p3"].held_by = "SFLBBS:N4SFL-1"
+        with st.lock:
+            st.derive_packet_interlock(time.time())
+        self.assertTrue(st.cards["p2"].interlocked)
+        self.assertFalse(st.cards["p3"].interlocked)           # VARA ports read their own page
+        st.cards["p3"].held_by = ""
+        with st.lock:
+            st.derive_packet_interlock(time.time())
+        self.assertFalse(st.cards["p2"].interlocked)
+
+    def test_held_port_that_just_dialled_is_forwarding_not_stuck(self):
+        # 2026-11-24: VARA logs only attempts 1 and 15 of each call, so between them the
+        # BBS forwarder's port looked idle but held. It is retrying, not stuck.
+        st = self._state()
+        c = st.cards["p3"]
+        c.held_by = "SFLBBS:N4SFL-1"
+        now = time.time()
+        c.on_calling(now - 60, "KK4DIV-1", 15, 15)
+        c.on_disconnect(now - 55)                       # the attempt set ended
+        self.assertEqual(c.snap(now)["retry"]["peer"], "KK4DIV-1")
+        self.assertIsNone(c.snap(now + 200)["retry"])   # nothing dialled for a while: suspicious
+        c.held_by = ""
+        self.assertIsNone(c.snap(now)["retry"])         # not held: just idle
+
     def test_scan_flag_unknown_when_rig_row_is_stale(self):
         st = self._state()
         st.rig["flag"], st.rig["t"] = "", time.time() - 60
@@ -375,6 +403,17 @@ class RadioAndApps(unittest.TestCase):
         self.assertEqual(lc.format_dial("10147000"), "10.147")
         self.assertEqual(lc.format_dial("145650000"), "145.650")
         self.assertIsNone(lc.format_dial("RPRT -1"))
+
+    def test_band_of_names_the_band_the_radio_was_on(self):
+        # Dials the FT-991A really scans on HF packet (seen 2026-11-23).
+        self.assertEqual(lc.band_of("7.104"), "40M")
+        self.assertEqual(lc.band_of("14.105"), "20M")
+        self.assertEqual(lc.band_of("14.1065"), "20M")
+        self.assertEqual(lc.band_of("3.596"), "80M")
+        self.assertEqual(lc.band_of("10.147"), "30M")
+        self.assertEqual(lc.band_of("145.650"), "2M")
+        self.assertEqual(lc.band_of("12.5"), "")
+        self.assertEqual(lc.band_of(None), "")
 
     def test_settle_skips_the_in_between_value(self):
         s = lc.Settle(1.3)

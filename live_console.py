@@ -63,7 +63,8 @@ FEED_KEEP = 300          # feed lines kept per card
 FEED_SEND = 100          # feed lines sent to the page
 HIST_KEEP = 300          # meter samples kept per card (about 5 minutes)
 INCOMING_EXPIRY = 25     # seconds an "incoming call" stays up with no follow-up
-CALLING_EXPIRY = 45      # same for an outgoing call attempt
+RETRY_WINDOW = 150       # a held, idle-looking port that dialled this recently is a forwarder retrying
+CALLING_EXPIRY = 45     # same for an outgoing call attempt
 
 
 # ───────────────────────── parsers (pure functions) ─────────────────────────
@@ -472,6 +473,24 @@ def format_dial(hz):
     return f"{whole}.{frac.ljust(3, '0')}"
 
 
+_BANDS = [(1.8, 2.0, "160M"), (3.5, 4.0, "80M"), (5.3, 5.5, "60M"), (7.0, 7.3, "40M"),
+          (10.1, 10.15, "30M"), (14.0, 14.35, "20M"), (18.068, 18.168, "17M"),
+          (21.0, 21.45, "15M"), (24.89, 24.99, "12M"), (28.0, 29.7, "10M"), (50.0, 54.0, "6M"),
+          (144.0, 148.0, "2M"), (420.0, 450.0, "70cm")]
+
+
+def band_of(mhz):
+    """Dial in MHz (number or text such as '7.104') -> amateur band name ('40M'), or ''."""
+    try:
+        f = float(mhz)
+    except (TypeError, ValueError):
+        return ""
+    for lo, hi, name in _BANDS:
+        if lo <= f <= hi:
+            return name
+    return ""
+
+
 _APPLOG_RE = re.compile(r"^(\d{6}) (\d\d:\d\d:\d\d) (.)(\S*)\s+(.*)$")
 
 
@@ -775,6 +794,7 @@ class Card:
         self.session = None
         self.last_session = None
         self.calling = None          # {"peer", "attempt", "of"}
+        self.last_calling = None     # same, plus "t"; kept after the attempt ends
         self.status = {}             # raw rows from the BPQ driver page
         self.sn = None
         self.traffic = None          # (sent, rxed, queued)
@@ -855,6 +875,7 @@ class Card:
     def on_calling(self, t, peer, attempt, of):
         if self.state != "connected":
             self.calling = {"peer": peer, "attempt": attempt, "of": of}
+            self.last_calling = dict(self.calling, t=t)
             self.set_state("calling", t)
             self.state_t = t
 
@@ -970,6 +991,18 @@ class Card:
             why.append("no data: " + self.sources[0].error)
         return why
 
+    def forwarding_retry(self, now):
+        """A session (the BBS forwarder) holds this port while the modem shows no call, and
+        it was dialling a station a moment ago: VARA logs only the first and last of a
+        station's 15 attempts, so between them the console sees an idle modem. That is the
+        forwarder retrying, not a stuck session (2026-11-24: KD4WLE-3 and KK4DIV-1 for 20+
+        minutes, then KD4WLE-3 answered). Returns the last call attempt or None."""
+        lc = self.last_calling
+        if self.kind == "vara" and self.held_by and self.state == "idle" and lc \
+                and now - lc["t"] < RETRY_WINDOW:
+            return dict(lc)
+        return None
+
     def snap(self, now, hm=None, hwhy=None):
         why = self.down_reasons(hm, hwhy)
         d = {"id": self.id, "name": self.name, "kind": self.kind,
@@ -987,7 +1020,8 @@ class Card:
         if self.kind in ("vara", "tail"):
             d.update({"state": self.state, "state_t": self.state_t,
                       "session": self.session, "last_session": self.last_session,
-                      "calling": self.calling})
+                      "calling": self.calling,
+                      "retry": self.forwarding_retry(now)})
         if self.users_fn:
             users = self.users_fn(now)
             d["mesh_users"] = users
@@ -1160,7 +1194,9 @@ class State:
             for c in members:
                 if c.kind == "vara":
                     continue                      # these read it from BPQ32's own page
-                inter = any(o is not c and o.state in ("connected", "incoming", "calling")
+                # another port in a call, or holding a session that is attached to it
+                # (BPQ's own window shows Interlocked then too, 2026-11-24)
+                inter = any(o is not c and (o.state in ("connected", "incoming", "calling") or o.held_by)
                             for o in members)
                 if c.interlocked and not inter:
                     c.unlocked_t = now            # just went from interlocked to free
@@ -1899,7 +1935,15 @@ class AgwMonitor(threading.Thread):
                 c.rx_frames += 1
                 c.last_rx_t = now
                 if src:
-                    c.last_heard = {"call": src, "t": now}
+                    # the band the radio was on when the frame came in (shared HF radios scan)
+                    band = ""
+                    for r in self.state.radios:
+                        if c.port in r["ports"]:
+                            cat = self.state.cat.get(r["name"])
+                            if cat and now - cat.get("t", 0) < 15:
+                                band = band_of(cat.get("freq"))
+                            break
+                    c.last_heard = {"call": src, "t": now, "band": band}
                 c.add_feed(now, "rx", text)
 
 
