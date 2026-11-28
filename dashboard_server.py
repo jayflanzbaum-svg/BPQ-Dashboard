@@ -326,6 +326,11 @@ def _load_notify_cfg():
             "twilio_sid":           s.get("twilio_sid", fallback="").strip(),
             "twilio_token":         s.get("twilio_token", fallback="").strip(),
             "twilio_from":          s.get("twilio_from", fallback="").strip(),
+            # notify-hub: path to the shared notify-hub repo. When set, email and
+            # SMS go out through it (its notify.toml decides recipients and
+            # providers); email_to/sms_to still gate which channels are used.
+            # Blank, or if the hub fails to load, the built-in senders are used.
+            "notify_hub":           s.get("notify_hub", fallback="").strip(),
             "alert_after_failures": s.getint("alert_after_failures", fallback=3),
             # Text-message commands (see _run_sms_command). Off unless both set.
             "sms_commands":         s.getboolean("sms_commands", fallback=False),
@@ -336,7 +341,12 @@ def _load_notify_cfg():
         if _notify_cfg["enabled"]:
             print(f"  Notifications enabled (alert after "
                   f"{_notify_cfg['alert_after_failures']} consecutive failed probes)")
-            print(f"  SMS channel: {'Twilio' if _twilio_ready() else 'carrier email gateway'}")
+            _load_notify_hub()
+            if _hub_cfg is not None:
+                print(f"  Delivery: notify-hub ({_hub_cfg.path}), "
+                      f"SMS via {_hub_cfg.sms.get('kind', 'twilio')}")
+            else:
+                print(f"  SMS channel: {'Twilio' if _twilio_ready() else 'carrier email gateway'}")
             if _notify_cfg["sms_commands"] and not _notify_cfg["command_pin"].isalnum():
                 print("  Text commands NOT enabled: command_pin must be set (letters/digits)")
                 _notify_cfg["command_pin"] = ""
@@ -411,11 +421,53 @@ def _send_twilio_sms(to_number, body):
         return (False, f"{type(e).__name__}: {e}{detail}")
 
 
+_hub_cfg  = None    # notify_hub.Config when notify_hub is configured and loaded
+_hub_send = None
+
+
+def _load_notify_hub():
+    """Import the shared notify-hub repo named by notify_hub in the cfg. Any
+    failure is printed and the built-in senders stay in charge, so a broken hub
+    can never silence alerts."""
+    global _hub_cfg, _hub_send
+    _hub_cfg = _hub_send = None
+    hub_dir = _notify_cfg.get("notify_hub", "")
+    if not hub_dir:
+        return
+    try:
+        if hub_dir not in sys.path:
+            sys.path.insert(0, hub_dir)
+        from notify_hub import load_config, send
+        cfg = load_config()
+        if "bpq-dashboard" not in cfg.projects:
+            raise ValueError("notify.toml has no [projects.bpq-dashboard]")
+        _hub_cfg, _hub_send = cfg, send
+    except Exception as e:
+        print(f"  notify-hub NOT loaded ({type(e).__name__}: {e}); using built-in senders")
+
+
+def _deliver_via_hub(kind, subject, body):
+    """One channel through notify-hub. SMS bodies already carry the node label,
+    so they go out verbatim as the hub's subject with no body."""
+    try:
+        if kind == "sms":
+            result = _hub_send("bpq-dashboard", "alert", body, "",
+                               config=_hub_cfg, channels_override=["sms"])
+        else:
+            result = _hub_send("bpq-dashboard", "alert", subject, body,
+                               config=_hub_cfg, channels_override=["email"])
+    except Exception as e:
+        return (False, f"notify-hub {type(e).__name__}: {e}")
+    return (True, "") if result.ok else (False, f"notify-hub: {result.summary()}")
+
+
 def _deliver(kind, to_addr, subject, body):
     """Send one message on one channel. Single dispatch point so the alert
     senders and the retry queue always agree on how a channel is delivered."""
     if not to_addr:
         return (False, "no recipient configured")
+    if _hub_cfg is not None:
+        return _deliver_via_hub(kind, subject, body)
     if kind == "sms" and _twilio_ready():
         return _send_twilio_sms(to_addr, body)
     return _send_email(to_addr, subject, body)
