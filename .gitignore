@@ -50,3 +50,9 @@ dashboard_server.log.*
 # Live console runtime log
 live_console.log
 live_console.log.*
+
+# Restart flags written by the live console for the terminal tabs
+restart_flags/
+
+# Live-links runtime log (dashboard_server.py)
+bpq_live_sessions.log
