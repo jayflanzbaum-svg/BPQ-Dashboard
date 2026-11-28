@@ -28,6 +28,14 @@
 # bpq_dashboard.py (someone else's callsign/grid/log path), which will
 # misclassify every caller. Fill this in first.
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Live links on the map: AGW monitor ports of your packet modems (Direwolf,
+# UZ7HO soundmodem), watched for AX.25 connections that don't go through
+# BPQ32 (e.g. GrayBAT or a terminal program on Direwolf's KISS port).
+# Optional; this is the default.
+# [live]
+# agw = 127.0.0.1:8000, 127.0.0.1:8020
+
 [station]
 home_call = N0CALL
 home_grid = FN31pr

@@ -2137,6 +2137,368 @@ def _write_settings(data):
         return (False, f"{type(e).__name__}: {e}")
 
 
+# ─── Live sessions (animated links on the map) ───────────────────────────────
+# The dashboard map polls /api/live-sessions every few seconds and draws a
+# moving dashed line from the home station to everyone connected right now.
+# Source: the Sessions table at the foot of BPQ32's /Node/Users.html — the
+# same table BPQ-Console reads (parse_node_sessions there). Each row pairs two
+# ends, e.g. 'Uplink(KD4ABC)' <--> 'BBS(N4SFL-1)', 'Circuit(N4SD:N4SD-7)',
+# 'TNC Uplink Port 7/1(N8FLA-12)' <--> 'Attached to Port 2/0'. Every callsign
+# on either end is reported; the page drops its own calls (home/op).
+LIVE_SESS_URL   = "http://127.0.0.1:8010/Node/Users.html"
+LIVE_SESS_TTL   = 3.0          # seconds; several open tabs share one BPQ32 fetch
+LIVE_SESS_LOG   = SCRIPT_DIR / "bpq_live_sessions.log"
+_live_lock      = threading.Lock()
+_live_cache     = {"t": 0.0, "data": None}
+_live_last_err  = {"msg": ""}
+_qrz_geo        = {"mtime": None, "data": {}}
+
+import re as _re
+_SESS_ROW_RE = _re.compile(r"<tr><td>([^<]*)</td><td>.*?</td><td>([^<]*)</td></tr>", _re.I | _re.S)
+# Callsign: 1-2 letter / digit+letter / letter+digit prefix, a digit, 1-4 letter suffix, optional SSID.
+_CALL_RE = _re.compile(r"\b((?:[A-Z]{1,2}|[0-9][A-Z]|[A-Z][0-9])[0-9][A-Z]{1,4})(-\d{1,2})?\b")
+
+
+def _log_live(msg):
+    try:
+        with open(LIVE_SESS_LOG, "a", encoding="utf-8") as f:
+            f.write(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n")
+    except Exception as e:
+        print(f"  live-sessions log write failed: {e}")
+
+
+_qrz_tried = set()
+
+
+def _qrz_fetch_async(base):
+    """One background QRZ lookup per new call (a station connected right now
+    that the dashboard has never resolved). bpq_dashboard.QRZClient writes the
+    answer into qrz_cache.json, where the next poll picks it up."""
+    if base in _qrz_tried:
+        return
+    _qrz_tried.add(base)
+
+    def run():
+        try:
+            cfg = configparser.ConfigParser()
+            cfg.read(CFG_FILE)
+            user = cfg.get("qrz", "username", fallback="")
+            pw = cfg.get("qrz", "password", fallback="")
+            if not (user and pw):
+                _log_live(f"QRZ lookup of {base} skipped: no [qrz] credentials")
+                return
+            import bpq_dashboard as bd
+            res = bd.QRZClient(user, pw, str(SCRIPT_DIR / "qrz_cache.json")).lookup(base)
+            _log_live(f"QRZ lookup of {base}: {'found' if res else 'no result'}")
+        except Exception as e:
+            _log_live(f"QRZ lookup of {base} failed: {type(e).__name__}: {e}")
+    threading.Thread(target=run, daemon=True, name=f"qrz-{base}").start()
+
+
+def _qrz_geo_lookup(base):
+    """lat/lng/name for a base call from qrz_cache.json (reloaded when it changes),
+    so a first-time caller still gets a line before the next dashboard rebuild."""
+    p = SCRIPT_DIR / "qrz_cache.json"
+    try:
+        mt = p.stat().st_mtime
+        if mt != _qrz_geo["mtime"]:
+            _qrz_geo["data"] = json.loads(p.read_text(encoding="utf-8"))
+            _qrz_geo["mtime"] = mt
+    except FileNotFoundError:
+        return None
+    except Exception as e:
+        _log_live(f"qrz_cache.json read failed: {e}")
+        return None
+    g = _qrz_geo["data"].get(base) or {}
+    if g.get("lat") is None or g.get("lng") is None:
+        if base not in _qrz_geo["data"]:
+            _qrz_fetch_async(base)
+        return None
+    return {"lat": g["lat"], "lng": g["lng"], "name": g.get("name", ""),
+            "location": g.get("location", "") or g.get("grid", "")}
+
+
+def parse_live_sessions(page):
+    """Sessions table of /Node/Users.html -> [{call, base, kind, dir, left, right}],
+    one entry per callsign seen in a row (deduped by call)."""
+    tail = page.rsplit("Sessions</h2>", 1)[-1] if "Sessions</h2>" in page else ""
+    import html as _html
+    out, seen = [], set()
+    for left, right in _SESS_ROW_RE.findall(tail):
+        left, right = _html.unescape(left).strip(), _html.unescape(right).strip()
+        for side, other in ((left, right), (right, left)):
+            kind = side.split("(", 1)[0].strip() or "Session"
+            inner = " ".join(_re.findall(r"\(([^)]*)\)", side))
+            for m in _CALL_RE.finditer(inner.upper()):
+                call = m.group(1) + (m.group(2) or "")
+                if call in seen:
+                    continue
+                seen.add(call)
+                out.append({"call": call, "base": m.group(1), "kind": kind,
+                            "dir": "out" if kind.lower().startswith("downlink") else "in",
+                            "peer": other, "left": left, "right": right})
+    return out
+
+
+# ── AX.25 links seen on the air (Direwolf / soundmodem AGW monitor) ──────────
+# BPQ32's Sessions table only lists connections that go through BPQ32. Apps
+# that drive Direwolf directly over KISS (GrayBAT, a terminal program as
+# N8FLA...) never show up there: 2026-11-27 N8FLA -> K4PKT-1 via GrayBAT was
+# invisible. So we also watch the modems' AGW monitor feed (receive-only, the
+# same way BPQ-Console does) and track layer-2 links between one of our calls
+# and anyone else: UA / I / RR / RNR / REJ = up, DISC / DM = down, and a link
+# with no frames for AGW_LINK_IDLE_S is dropped.
+AGW_DEFAULT      = "127.0.0.1:8000, 127.0.0.1:8020"   # VHF Direwolf, HF soundmodem
+AGW_LINK_IDLE_S  = 600
+_ax25_links      = {}      # (ours, far) -> {"t", "dir", "port", "addr", "closing"}
+_ax25_lock       = threading.Lock()
+_AGW_HDR = __import__("struct").Struct("<B3xBxBx10s10sI4x")      # 36 bytes
+_AGW_MON_RE = _re.compile(r"^\s*(\d+):Fm (\S+) To (\S+)(?: Via (\S+))?\s*<([^>]*)>", _re.S)
+
+
+def _self_bases():
+    """Base calls that count as 'us' (home + operator), from [station]."""
+    calls = {"N4SFL", "N8FLA"}
+    try:
+        cfg = configparser.ConfigParser()
+        cfg.read(CFG_FILE)
+        if cfg.has_section("station"):
+            hc = cfg["station"].get("home_call", "").strip().upper()
+            oc = cfg["station"].get("op_call", "").strip().upper()
+            if hc or oc:
+                calls = {c for c in (hc, oc) if c}
+    except Exception as e:
+        _log_live(f"[station] read failed, using N4SFL/N8FLA: {e}")
+    return calls
+
+
+def _agw_endpoints():
+    raw = AGW_DEFAULT
+    try:
+        cfg = configparser.ConfigParser()
+        cfg.read(CFG_FILE)
+        raw = cfg.get("live", "agw", fallback=AGW_DEFAULT)
+    except Exception as e:
+        _log_live(f"[live] agw read failed, using default: {e}")
+    out = []
+    for part in raw.split(","):
+        part = part.strip()
+        if ":" in part:
+            h, p = part.rsplit(":", 1)
+            try:
+                out.append((h.strip(), int(p)))
+            except ValueError:
+                _log_live(f"[live] agw: bad entry {part!r} ignored")
+    return out
+
+
+def ax25_frame(src, dst, ctl, port, addr, selfs, now=None):
+    """Update _ax25_links from one monitored frame (src -> dst, ctl text)."""
+    now = time.time() if now is None else now
+    sb, db = src.split("-")[0].upper(), dst.split("-")[0].upper()
+    if (sb in selfs) == (db in selfs):
+        return                              # not one of ours, or ours to ours
+    ours, far = (src, dst) if sb in selfs else (dst, src)
+    key = (ours.upper(), far.upper())
+    op = (ctl.split() or [""])[0].upper()
+    with _ax25_lock:
+        link = _ax25_links.get(key)
+        if op in ("DISC", "DM"):
+            if link:
+                link["closing"] = now
+            else:
+                _ax25_links[key] = {"t": now, "dir": "in", "port": port, "addr": addr, "closing": now}
+            return
+        if op in ("SABM", "SABME"):
+            if link and not link.get("closing"):
+                link["t"] = now
+            else:   # whoever sends SABM started it; it's only up once a UA comes back
+                _ax25_links[key] = {"t": now, "dir": "out" if sb in selfs else "in",
+                                    "port": port, "addr": addr, "closing": None, "pending": True}
+            return
+        if op == "UA":
+            if link and link.get("closing") and now - link["closing"] < 30:
+                return                      # the UA answering a DISC
+            if (link and not link.get("closing") and not link.get("pending")
+                    and now - link["t"] <= AGW_LINK_IDLE_S and db in selfs):
+                # A UA to us on a link that is already up answers our DISC.
+                # GrayBAT's own transmissions don't reach Direwolf's AGW monitor
+                # (2026-11-27: only K4PKT-1's side of the N8FLA session was
+                # seen), so that DISC is invisible and this UA is the only sign
+                # the session ended.
+                link["closing"] = now
+                return
+            # UA comes from the side that was called
+            d = link["dir"] if link and link.get("pending") else ("in" if sb in selfs else "out")
+            _ax25_links[key] = {"t": now, "dir": d, "port": port, "addr": addr, "closing": None}
+            return
+        if op in ("I", "RR", "RNR", "REJ", "SREJ"):
+            if link and not link.get("closing"):
+                link["t"] = now
+                link.pop("pending", None)
+            elif not link or now - (link.get("closing") or 0) > 30:
+                # joined mid-session (server restarted while connected)
+                _ax25_links[key] = {"t": now, "dir": link["dir"] if link else "in",
+                                    "port": port, "addr": addr, "closing": None}
+
+
+def ax25_current(now=None):
+    now = time.time() if now is None else now
+    out = []
+    with _ax25_lock:
+        for key, l in list(_ax25_links.items()):
+            if l.get("closing") and now - l["closing"] > 30:
+                del _ax25_links[key]
+            elif now - l["t"] > AGW_LINK_IDLE_S:
+                del _ax25_links[key]
+            elif not l.get("closing") and not l.get("pending"):
+                out.append((key, l))
+    return out
+
+
+def _agw_monitor_thread(host, port):
+    import socket
+    addr = f"{host}:{port}"
+    last_err = ""
+    while True:
+        try:
+            with socket.create_connection((host, port), timeout=5) as sock:
+                sock.settimeout(60)
+                sock.sendall(_AGW_HDR.pack(0, ord("m"), 0, b"", b"", 0))
+                if last_err:
+                    _log_live(f"AGW monitor {addr}: connected again")
+                last_err = ""
+                selfs, selfs_t = _self_bases(), time.time()
+
+                def recv(n):
+                    buf = b""
+                    while len(buf) < n:
+                        try:
+                            chunk = sock.recv(n - len(buf))
+                        except socket.timeout:
+                            continue
+                        if not chunk:
+                            raise ConnectionError("modem closed the monitor connection")
+                        buf += chunk
+                    return buf
+                while True:
+                    rport, kind, _pid, cfrom, cto, dlen = _AGW_HDR.unpack(recv(_AGW_HDR.size))
+                    if dlen > 65536:
+                        raise ValueError(f"implausible AGW frame length {dlen}")
+                    data = recv(dlen) if dlen else b""
+                    if chr(kind) not in "UIST":
+                        continue
+                    m = _AGW_MON_RE.match(data.decode("latin-1", "replace").replace("\0", ""))
+                    if not m:
+                        continue
+                    if time.time() - selfs_t > 300:
+                        selfs, selfs_t = _self_bases(), time.time()
+                    ax25_frame(m.group(2), m.group(3), m.group(5), rport, addr, selfs)
+        except Exception as e:
+            msg = f"{type(e).__name__}: {e}"
+            if msg != last_err:
+                _log_live(f"AGW monitor {addr}: {msg} (retrying every 15 s)")
+                last_err = msg
+        time.sleep(15)
+
+
+def start_agw_monitors():
+    for host, port in _agw_endpoints():
+        threading.Thread(target=_agw_monitor_thread, args=(host, port), daemon=True,
+                         name=f"agw-{host}:{port}").start()
+
+
+# A sysop session that ATTACHes a port (BPQ Terminal: ATTACH 3, C KD4WLE-3)
+# shows in the Sessions table only as 'TNC Uplink Port 7/1(N8FLA-12)' <-->
+# 'Attached to Port 3/0': the far station is not named there, and N8FLA-12 is
+# our own call, so the map had no line (2026-11-27, N8FLA-12 -> KD4WLE-3 over
+# VARA). The port's driver page (/Node/Port?N, VARA/Data2G driver) does name
+# it: 'TNC State N8FLA-12 Connected to KD4WLE-3 Outbound Freq 3.596 ... S/N -9.1'.
+_ATTACHED_RE  = _re.compile(r"Attached to Port (\d+)", _re.I)
+_PORT_CONN_RE = _re.compile(r"TNC State\s+(\S+)\s+Connected to\s+(\S+)\s*(Outbound|Inbound)?", _re.I)
+_PORT_FREQ_RE = _re.compile(r"\bFreq\s+([\d.]+)", _re.I)
+_PORT_SN_RE   = _re.compile(r"S/N\s+(-?[\d.]+)", _re.I)
+
+
+def parse_port_status(page):
+    """/Node/Port?N driver page -> {ours, far, dir, freq, snr} or None when idle."""
+    import html as _html
+    text = " ".join(_html.unescape(_re.sub(r"<[^>]*>", " ", page)).split())
+    m = _PORT_CONN_RE.search(text)
+    if not m:
+        return None
+    far = m.group(2).upper()
+    if not _CALL_RE.fullmatch(far):
+        return None
+    f, s = _PORT_FREQ_RE.search(text), _PORT_SN_RE.search(text)
+    return {"ours": m.group(1).upper(), "far": far,
+            "dir": "in" if (m.group(3) or "").lower() == "inbound" else "out",
+            "freq": f.group(1) if f else "", "snr": s.group(1) if s else ""}
+
+
+def _attached_port_links(links):
+    """Far stations of 'Attached to Port N' sessions, read from each port's page."""
+    out, seen = [], {l["call"] for l in links}
+    ports = sorted({m.group(1) for l in links
+                    for m in _ATTACHED_RE.finditer(l.get("left", "") + " " + l.get("right", ""))})
+    for port in ports:
+        try:
+            with urlopen(f"http://127.0.0.1:8010/Node/Port?{port}", timeout=4) as r:
+                st = parse_port_status(r.read().decode("utf-8", errors="ignore"))
+        except Exception as e:
+            _log_live(f"BPQ32 Port?{port} status fetch failed: {type(e).__name__}: {e}")
+            continue
+        if not st or st["far"] in seen:
+            continue
+        seen.add(st["far"])
+        detail = " ".join(x for x in (st["freq"] and f"{st['freq']} MHz",
+                                      st["snr"] and f"S/N {st['snr']}") if x)
+        out.append({"call": st["far"], "base": st["far"].split("-")[0],
+                    "kind": f"Port {port}", "dir": st["dir"], "peer": st["ours"],
+                    "left": st["ours"], "right": st["far"] + (f" ({detail})" if detail else ""),
+                    "port": int(port), "freq": st["freq"], "snr": st["snr"]})
+    return out
+
+
+def get_live_sessions():
+    with _live_lock:
+        now = time.time()
+        if _live_cache["data"] is not None and now - _live_cache["t"] < LIVE_SESS_TTL:
+            return _live_cache["data"]
+        try:
+            with urlopen(LIVE_SESS_URL, timeout=4) as r:
+                page = r.read().decode("utf-8", errors="ignore")
+            links = parse_live_sessions(page)
+            links += _attached_port_links(links)
+            data = {"ok": True, "ts": now, "links": links}
+            _live_last_err["msg"] = ""
+        except Exception as e:
+            msg = f"{type(e).__name__}: {e}"
+            if msg != _live_last_err["msg"]:      # log each distinct failure once, not every poll
+                _log_live(f"BPQ32 Users.html fetch failed: {msg}")
+                _live_last_err["msg"] = msg
+            links = []
+            data = {"ok": False, "ts": now, "links": links, "error": msg}
+        # On-air AX.25 links (apps that bypass BPQ32, e.g. GrayBAT) — still
+        # shown when BPQ32 itself is down.
+        seen = {l["call"] for l in links}
+        for (ours, far), l in ax25_current(now):
+            if far in seen:
+                continue
+            seen.add(far)
+            links.append({"call": far, "base": far.split("-")[0], "kind": "AX.25 link",
+                          "dir": l["dir"], "peer": ours, "left": ours, "right": far,
+                          "source": "air", "idle_s": int(now - l["t"])})
+        for l in links:
+            g = _qrz_geo_lookup(l["base"])
+            if g:
+                l.update(g)
+        if links and not data["ok"]:
+            data["ok"] = True                    # we still have something real to show
+        _live_cache.update(t=now, data=data)
+        return data
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args): pass
 
@@ -2175,6 +2537,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, json.dumps(db_get_welcomed(kind)).encode())
         elif path == "/api/settings":
             self._send(200, json.dumps(_read_settings_masked()).encode())
+        elif path == "/api/live-sessions":
+            self._send(200, json.dumps(get_live_sessions()).encode())
         else:
             self._send(404, b'{"error":"not found"}')
 
@@ -2463,6 +2827,9 @@ if __name__ == "__main__":
         # Liveness probe: fires immediately, then every PROBE_INTERVAL seconds.
         threading.Thread(target=_probe_thread, daemon=True).start()
         print(f"  Liveness probe active — {PROBE_URL} every {PROBE_INTERVAL}s")
+
+        start_agw_monitors()
+        print(f"  On-air link monitor — AGW {', '.join(f'{h}:{p}' for h, p in _agw_endpoints())}")
 
         if _sms_cmd_enabled():
             threading.Thread(target=_sms_command_thread, daemon=True).start()
