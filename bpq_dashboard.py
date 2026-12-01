@@ -1189,7 +1189,8 @@ def winlink_cell(call: str) -> str:
     href   = f"{WEBMAIL_URL}#compose?{params}"
     addr   = f"{call}@winlink.org"
     return (f"<td style='text-align:center;white-space:nowrap'>"
-            f"<a href='{href}' target='bpq-alt-webmail' title='Compose Winlink message to {addr}' "
+            f"<a href='{href}' target='bpq-alt-webmail' onclick='return wlCompose(this)' "
+            f"title='Compose Winlink message to {addr}' "
             f"style='color:#8b5cf6;vertical-align:middle;text-decoration:none'>{env}</a></td>")
 
 
@@ -4361,13 +4362,54 @@ function sendViaWinlink() {{
   // 'bpq-alt-webmail' window with the compose form pre-filled, instead of
   // a mailto: link (which has no registered handler in this setup and
   // silently did nothing).
-  const params = new URLSearchParams({{to: _wlcCall + '@winlink.org', subject: subj, body: body, type: 'P'}});
-  const href = {WEBMAIL_URL!r} + '#compose?' + params.toString();
-  window.open(href, 'bpq-alt-webmail');
-
   const stat = document.getElementById('wlc-status');
-  stat.innerHTML = '\\u2713 Opening BPQ Alt Webmail…';
+  stat.textContent = 'Sending to BPQ Alt Webmail\\u2026';
   stat.style.color = '#8b5cf6';
+  openWebmailCompose({{to: _wlcCall + '@winlink.org', subject: subj, body: body, type: 'P'}}, (msg, ok) => {{
+    stat.textContent = msg;
+    stat.style.color = ok ? '#8b5cf6' : '#f59e0b';
+  }});
+}}
+
+// Open BPQ-Alt-Webmail's compose window pre-filled. The stack keeps the
+// webmail open as its own Edge app window next to this one, and
+// window.open() cannot reach a window it did not open (different port, too).
+// So the request goes through dashboard_server.py, which the webmail polls
+// every 2 s. If no webmail window is polling, or none takes it within 4 s,
+// fall back to opening the compose link in a new window.
+async function openWebmailCompose(req, report) {{
+  report = report || ((msg, ok) => {{ if (!ok) console.warn(msg); }});
+  const href = {WEBMAIL_URL!r} + '#compose?' + new URLSearchParams(req).toString();
+  const fallback = (why) => {{
+    const w = window.open(href, 'bpq-alt-webmail');
+    if (w) report('\\u2713 Opened BPQ Alt Webmail in a new window (' + why + ')', true);
+    else report('Could not open BPQ Alt Webmail: the browser blocked the window (' + why + ')', false);
+  }};
+  let r;
+  try {{
+    r = await (await fetch('/api/webmail-compose', {{method: 'POST',
+      headers: {{'Content-Type': 'application/json'}}, body: JSON.stringify(req)}})).json();
+  }} catch (e) {{
+    console.error('webmail compose relay failed', e);
+    return fallback('dashboard server not answering');
+  }}
+  if (!r.ok) {{ report('Webmail compose failed: ' + (r.error || 'unknown error'), false); return; }}
+  if (!r.listening) return fallback('no webmail window open');
+  for (let i = 0; i < 16; i++) {{
+    await new Promise(res => setTimeout(res, 250));
+    try {{
+      const s = await (await fetch('/api/webmail-compose/status?id=' + r.id)).json();
+      if (s.taken) {{ report('\\u2713 Opened in BPQ Alt Webmail', true); return; }}
+    }} catch (e) {{ console.error('webmail compose status failed', e); }}
+  }}
+  fallback('the open webmail window did not pick it up');
+}}
+
+// Envelope icons in the detail tables (winlink_cell): same relay.
+function wlCompose(a) {{
+  const qs = a.getAttribute('href').split('#compose?')[1] || '';
+  openWebmailCompose(Object.fromEntries(new URLSearchParams(qs)));
+  return false;
 }}
 
 // One message, two copies: the server posts it through BPQ32's WebMail to

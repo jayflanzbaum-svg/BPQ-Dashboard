@@ -2499,6 +2499,66 @@ def get_live_sessions():
         return data
 
 
+# ─── Compose relay to the Alt webmail window ────────────────────────────────
+# The stack opens the dashboard and BPQ-Alt-Webmail as two separate Edge app
+# windows side by side (BPQ-Node\open-stack-windows.ps1). The dashboard's
+# window.open(url, 'bpq-alt-webmail') cannot reach a window it did not open,
+# and the pages are on different ports (5999 / 8010), so they cannot message
+# each other directly. Instead the dashboard POSTs the compose request here,
+# and the webmail page (which polls GET /api/webmail-compose every 2 s) takes
+# it and opens its compose window pre-filled. The dashboard then checks
+# /api/webmail-compose/status?id=N; if no webmail took it within a few seconds
+# (no webmail window open), it falls back to opening one itself.
+COMPOSE_TTL_S     = 15     # a request nobody takes in this long is dropped
+COMPOSE_FRESH_S   = 6      # a webmail that polled this recently counts as open
+_compose_lock     = threading.Lock()
+_compose          = {"seq": 0, "pending": None, "taken": set(), "last_poll": 0.0}
+
+
+def _log_compose(msg):
+    # stdout goes to dashboard_server.log (run_server_hidden.cmd)
+    print(f"  [{datetime.now().strftime('%H:%M:%S')}] webmail compose: {msg}", flush=True)
+
+
+def compose_post(data):
+    """Queue one compose request for the webmail window."""
+    req = {k: str(data.get(k, ""))[:20000] for k in ("to", "subject", "body", "type")}
+    if not req["to"].strip():
+        return {"ok": False, "error": "to is required"}
+    with _compose_lock:
+        _compose["seq"] += 1
+        req["id"], req["t"] = _compose["seq"], time.time()
+        _compose["pending"] = req
+        listening = time.time() - _compose["last_poll"] < COMPOSE_FRESH_S
+    _log_compose(f"#{req['id']} to {req['to']} queued "
+                 f"({'webmail window is polling' if listening else 'no webmail window polling'})")
+    return {"ok": True, "id": req["id"], "listening": listening}
+
+
+def compose_take():
+    """Webmail poll: hand over the waiting request (once), or {id: 0}."""
+    now = time.time()
+    with _compose_lock:
+        _compose["last_poll"] = now
+        req = _compose["pending"]
+        if not req:
+            return {"id": 0}
+        _compose["pending"] = None
+        if now - req["t"] > COMPOSE_TTL_S:
+            _log_compose(f"#{req['id']} expired before a webmail window took it")
+            return {"id": 0}
+        _compose["taken"].add(req["id"])
+    _log_compose(f"#{req['id']} taken by the webmail window")
+    return {k: req[k] for k in ("id", "to", "subject", "body", "type")}
+
+
+def compose_status(rid):
+    with _compose_lock:
+        taken = rid in _compose["taken"]
+        listening = time.time() - _compose["last_poll"] < COMPOSE_FRESH_S
+    return {"id": rid, "taken": taken, "listening": listening}
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args): pass
 
@@ -2539,12 +2599,29 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, json.dumps(_read_settings_masked()).encode())
         elif path == "/api/live-sessions":
             self._send(200, json.dumps(get_live_sessions()).encode())
+        elif path == "/api/webmail-compose":
+            # Polled by the Alt webmail window (it takes the waiting request).
+            self._send(200, json.dumps(compose_take()).encode())
+        elif path == "/api/webmail-compose/status":
+            q = parse_qs(urlparse(self.path).query)
+            try:
+                rid = int(q.get("id", ["0"])[0])
+            except ValueError:
+                rid = 0
+            self._send(200, json.dumps(compose_status(rid)).encode())
         else:
             self._send(404, b'{"error":"not found"}')
 
     def do_POST(self):
         path = urlparse(self.path).path
-        if path == "/api/email":
+        if path == "/api/webmail-compose":
+            try:
+                data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+                self._send(200, json.dumps(compose_post(data)).encode())
+            except Exception as e:
+                _log_compose(f"compose request failed: {type(e).__name__}: {e}")
+                self._send(500, json.dumps({"ok": False, "error": str(e)}).encode())
+        elif path == "/api/email":
             body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
             try:
                 data  = json.loads(body)
