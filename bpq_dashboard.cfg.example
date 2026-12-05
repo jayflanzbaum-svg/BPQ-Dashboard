@@ -265,6 +265,14 @@ displayfusion_profile =
 # exe          = C:\Program Files (x86)\VARA\VARA.exe
 # autorestart  = false           ; VARA is usually owned by BPQ32 itself —
 #                                 ; leave false and use the full-stack restart instead
+#
+# [modem:SoundModem]
+# enabled      = true
+# type         = soundmodem      ; UZ7HO soundmodem.exe; alive = the exe is running
+# bpq_port     = 2
+# exe          = C:\Soundmodem\soundmodem.exe
+# autorestart  = true            ; also restarts it after a console <-> RDP session
+#                                 ; switch, when it would otherwise run on deaf
 
 
 # ---------------------------------------------------------------------------

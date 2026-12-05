@@ -2134,6 +2134,8 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
             elif _mst.get("restart_failed"):
                 _detail = ("auto-restart failed — it keeps exiting; try Restart BPQ Stack"
                            if _mtype == "process" else
+                           "auto-restart failed — check the radio's USB soundcard / PTT port, then Restart BPQ Stack"
+                           if _mtype == "soundmodem" else
                            "auto-restart failed — check the soundcard / USB connection and relaunch Direwolf")
             elif _mst.get("restart_attempts"):
                 _detail = f"auto-restarting (attempt {_mst.get('restart_attempts')} of 3)"
@@ -5769,6 +5771,7 @@ def main():
         nm      = o["name"]
         _otype  = ((node_state.get("modems") or {}).get(nm) or {}).get("type")
         what    = ("BPQ32 program" if _otype == "process"
+                   else "Soundmodem" if _otype == "soundmodem"
                    else "VARA" if "vara" in nm.lower() else "Direwolf")
         _noun   = "" if _otype == "process" else " modem"
         start_d = o["start"].strftime("%Y-%m-%d")

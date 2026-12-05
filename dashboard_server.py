@@ -858,7 +858,7 @@ def _probe_modem_proc(m):
     handles genuine transient failures."""
     timeout = MODEM_PROBE_TIMEOUT + 8
     config  = (m.get("config") or "").strip()
-    if m.get("type") == "process":
+    if m.get("type") in ("process", "soundmodem"):
         return _probe_app_proc(m, timeout)
     try:
         if IS_WINDOWS:
@@ -910,6 +910,159 @@ def _probe_app_proc(m, timeout):
     except Exception as e:
         _log_modem(m.get("name", "?"), f"app probe error (treating as up): {e}")
         return True
+
+
+# ─── UZ7HO Soundmodem: stale audio after a console <-> RDP switch ─────────────
+# Soundmodem opens its soundcard once, at launch. When the Windows session it
+# runs in moves between the local console and Remote Desktop, Windows rebuilds
+# the session's audio devices and Soundmodem's open handles go dead: it keeps
+# running and stays attached to BPQ32 on AGW 8020, but hears nothing and sends
+# nothing. Nothing in BPQ32 shows it. 2026-12-02: started 17:10 at the console,
+# session moved to RDP at 17:13, no frames in or out (beacons included) until
+# the 12-04 07:35 stack restart. A Soundmodem started INSIDE the RDP session
+# works (12-04), so the fix is simply to restart it after every such switch.
+# VARA reopens its card by itself and Direwolf exits (so its autorestart fires);
+# Soundmodem is the one that needs this.
+SOUNDMODEM_SWITCH_SETTLE = 45    # s after a session switch before restarting
+SOUNDMODEM_RESTART_GAP   = 300   # s between audio restarts, so a bad clock or a
+                                 # flapping session can't cause a restart loop
+
+
+def _soundmodem_audio_stale(m):
+    """(stale, detail). stale is True when the running Soundmodem was started
+    before the latest disconnect/reconnect (LocalSessionManager events 24/25)
+    of the Windows session it runs in, that session is attached now (not
+    Disc), and the switch is at least SOUNDMODEM_SWITCH_SETTLE seconds old.
+    (False, reason) when it can't be told; errors are logged, never raised."""
+    if not IS_WINDOWS:
+        return (False, "not Windows")
+    image = os.path.basename(m.get("exe") or "")
+    if not image:
+        return (False, "exe not set in cfg")
+    # One PowerShell call: the process's start time and session, then the
+    # newest 24/25 event for that session after it started.
+    ps = (
+        f"$p = Get-CimInstance Win32_Process -Filter \"Name='{image}'\" | "
+        "Sort-Object CreationDate | Select-Object -First 1; "
+        "if (-not $p) { 'NOPROC'; exit }; "
+        "$ev = Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-TerminalServices-"
+        "LocalSessionManager/Operational'; Id=24,25; StartTime=$p.CreationDate} "
+        "-ErrorAction SilentlyContinue | Where-Object { $_.Message -match "
+        "('Session ID:\\s*' + $p.SessionId + '\\s') } | Select-Object -First 1; "
+        "ConvertTo-Json -Compress @{pid=$p.ProcessId; sid=$p.SessionId; "
+        "started=$p.CreationDate.ToString('s'); "
+        "switch=$(if ($ev) { $ev.TimeCreated.ToString('s') } else { '' }); "
+        "evid=$(if ($ev) { $ev.Id } else { 0 })}")
+    try:
+        out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                             capture_output=True, text=True, timeout=40,
+                             creationflags=_NO_WINDOW)
+        txt = (out.stdout or "").strip()
+        if txt == "NOPROC":
+            return (False, "not running")
+        d = json.loads(txt)
+    except Exception as e:
+        _log_modem(m.get("name", "?"), f"audio check failed: {type(e).__name__}: {e} "
+                                       f"{(out.stderr or '')[:200] if 'out' in locals() else ''}")
+        return (False, "check failed")
+    if not d.get("switch"):
+        return (False, f"no session switch since it started {d.get('started')}")
+    try:
+        age = (datetime.now() - datetime.fromisoformat(d["switch"])).total_seconds()
+    except Exception as e:
+        _log_modem(m.get("name", "?"), f"audio check: bad event time {d.get('switch')!r}: {e}")
+        return (False, "check failed")
+    if age < SOUNDMODEM_SWITCH_SETTLE:
+        return (False, f"session switch {int(age)} s ago, settling")
+    sess_id, state = _stack_session()
+    if sess_id == d.get("sid") and (state or "").lower() == "disc":
+        return (False, "session disconnected, no audio to reopen yet")
+    kind = "disconnect" if d.get("evid") == 24 else "reconnect"
+    return (True, f"pid {d.get('pid')} started {d.get('started')}, session {d.get('sid')} "
+                  f"{kind} at {d.get('switch')}")
+
+
+def _soundmodem_pids(image):
+    """PIDs of running processes with this image name ([] on error, logged)."""
+    try:
+        out = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {image}", "/FO", "CSV", "/NH"],
+                             capture_output=True, text=True, timeout=15,
+                             creationflags=_NO_WINDOW)
+        pids = []
+        for line in (out.stdout or "").splitlines():
+            cols = [c.strip('"') for c in line.split('","')]
+            if len(cols) > 1 and cols[0].lower() == image.lower() and cols[1].isdigit():
+                pids.append(int(cols[1]))
+        return pids
+    except Exception as e:
+        _log_modem("SoundModem", f"could not list {image}: {type(e).__name__}: {e}")
+        return []
+
+
+def _restart_soundmodem(m):
+    """Stop Soundmodem and start it again. BPQ32 launches it at stack start
+    (PATH on the UZ7HO port) and may relaunch it by itself once it is gone,
+    so wait and only launch our own copy if none has appeared: two copies
+    would fight over AGW 8020, the soundcard and the PTT port.
+    Returns (ok, error_msg)."""
+    exe   = m.get("exe") or ""
+    image = os.path.basename(exe)
+    if not image:
+        return (False, "exe not set in cfg")
+    name = m.get("name", "?")
+    old = _soundmodem_pids(image)
+    for pid in old:
+        try:
+            r = subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True,
+                               text=True, timeout=15, creationflags=_NO_WINDOW)
+            _log_modem(name, f"stopped pid {pid}" if r.returncode == 0 else
+                             f"taskkill pid {pid} rc={r.returncode}: "
+                             f"{((r.stdout or '') + (r.stderr or '')).strip()}")
+        except Exception as e:
+            _log_modem(name, f"could not stop pid {pid}: {type(e).__name__}: {e}")
+    time.sleep(10)   # release the soundcard / COM port; give BPQ32 its chance
+    now = [p for p in _soundmodem_pids(image) if p not in old]
+    if now:
+        _log_modem(name, f"BPQ32 relaunched it by itself (pid {', '.join(map(str, now))})")
+        return (True, "")
+    left = [p for p in _soundmodem_pids(image) if p in old]
+    if left:
+        return (False, f"old copy still running (pid {', '.join(map(str, left))})")
+    try:
+        subprocess.Popen([exe], cwd=(os.path.dirname(exe) or None))
+        return (True, "")
+    except Exception as e:
+        return (False, f"{type(e).__name__}: {e}")
+
+
+def _check_soundmodem_audio(m):
+    """Restart a running Soundmodem whose audio went stale (see above). Quiet:
+    logged to the modem log and the notification log, no text or email, since
+    every console <-> RDP switch triggers it. A Soundmodem that is not running
+    at all goes through the normal down/alert/autorestart path instead."""
+    name = m["name"]
+    with _node_state_lock:
+        st = _node_state.setdefault("modems", {}).setdefault(name, _modem_state_default())
+        last = st.get("last_audio_restart")
+        if _in_maintenance() or _alerts_paused() or _stack_stopped():
+            return
+    if last:
+        try:
+            if (datetime.now() - datetime.fromisoformat(last)).total_seconds() < SOUNDMODEM_RESTART_GAP:
+                return
+        except Exception as e:
+            _log_modem(name, f"bad last_audio_restart {last!r}: {e}")
+    stale, detail = _soundmodem_audio_stale(m)
+    if not stale:
+        return
+    _log_modem(name, f"audio stale after session switch ({detail}); restarting")
+    with _node_state_lock:
+        st["last_audio_restart"] = _ts_now_iso()
+        _persist_node_state()
+    ok, err = _restart_soundmodem(m)
+    msg = "restarted" if ok else f"restart FAILED: {err}"
+    _log_modem(name, f"audio restart {msg}")
+    _log_notification(f"{name}: {msg} after a console/RDP session switch (stale audio)")
 
 
 def _probe_vara(m):
@@ -1058,6 +1211,8 @@ def _restart_modem(m, kill_first=False):
     open the soundcard and PTT port it was holding."""
     if m.get("type") == "vara":
         return (False, "VARA is launched by BPQ32 — use Restart BPQ Stack instead")
+    if m.get("type") == "soundmodem":
+        return _restart_soundmodem(m)
     if m.get("type") == "process":
         # Same as start-bpq-wt.bat's `start "" BPQMail.exe`: it attaches to the
         # already-running BPQ32 by itself.
@@ -1247,7 +1402,8 @@ def _modem_alert_text(name, kind, attempt_no, mtype, reason=""):
     either way — see _send_modem_alerts_batch. `reason` is _diagnose_modem's
     verdict, added to down-type alerts."""
     now  = _ts_now_pretty()
-    what = {"vara": "VARA", "process": "BPQ32 program"}.get(mtype, "Direwolf")
+    what = {"vara": "VARA", "process": "BPQ32 program",
+            "soundmodem": "UZ7HO Soundmodem"}.get(mtype, "Direwolf")
     sms_reason = f" ({reason})" if reason else ""
     if reason.endswith(" missing"):
         hw_line = (f" Diagnosis: its radio interface ({reason}) is not present in "
@@ -1270,6 +1426,8 @@ def _modem_alert_text(name, kind, attempt_no, mtype, reason=""):
                  + ("it keeps exiting after launch; check the Windows Application "
                     "log for its crash, then try Restart BPQ Stack."
                     if mtype == "process" else
+                    "check the radio's USB soundcard and PTT port, then use Restart BPQ Stack."
+                    if mtype == "soundmodem" else
                     "check the USB soundcard / Digirig connection, then relaunch Direwolf."))
         sms   = f"{name} STILL DOWN"
     elif kind == "recovery":
@@ -1288,7 +1446,8 @@ def _modem_alert_text(name, kind, attempt_no, mtype, reason=""):
                      f"while this is down.")
         else:
             email = (f"{name} ({what}) stopped responding as of {now} — the "
-                     f"Direwolf process is not running.")
+                     f"{'Soundmodem' if mtype == 'soundmodem' else 'Direwolf'} "
+                     f"process is not running.")
         sms = f"{name} DOWN"
     if kind != "recovery":
         email += hw_line
@@ -1432,8 +1591,11 @@ def _probe_all_modems():
             ev = _apply_modem_result(m)
             if ev:
                 events.append((ev, m))
+            elif m.get("type") == "soundmodem" and m.get("autorestart"):
+                _check_soundmodem_audio(m)
         except Exception as e:
             print(f"  Modem probe error ({m.get('name')}): {e}")
+            _log_modem(m.get("name", "?"), f"probe error: {type(e).__name__}: {e}")
     if events:
         present = None
         if any(ev[1] != "recovery" for ev, _ in events):
