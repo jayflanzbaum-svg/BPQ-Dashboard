@@ -1799,8 +1799,18 @@ def _run_sms_command(text, source):
     cmd  = next((t for t in toks if t in ("DW", "DIREWOLF", "STACK", "STATUS", "HELP")), None)
     _log_notification(f"command received via {source}: {cmd or '(none)'}"
                       f" pin {'ok' if pin in toks else 'missing/wrong'}")
+    # The Twilio number is shared (TPRFN YES/STOP, bookstore answers), so every
+    # text from the operator shows up here. Only a text that starts with one of
+    # our command words gets a reply; anything else is someone else's reply.
+    # "STATUS1234" (no space) counts, so it gets the hint; "STACKS" does not.
+    first = toks[0] if toks else ""
+    m = re.match(r"^(DIREWOLF|DW|STACK|STATUS)(.*)$", first)
+    if not (m and (not m.group(2) or re.search(r"\d", m.group(2)))) \
+            and not (first == "HELP" and len(toks) > 1):
+        return
     if pin not in toks:
-        _sms_reply("command ignored - PIN missing or wrong")
+        _sms_reply("command ignored - PIN missing or wrong (send e.g. STATUS 1234, "
+                   "with a space)" if cmd is None else "command ignored - PIN missing or wrong")
         return
     try:
         if cmd in ("DW", "DIREWOLF"):
