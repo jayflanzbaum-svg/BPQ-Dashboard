@@ -624,6 +624,10 @@ def _send_outage_alert():
     else:
         hhmm_last = "n/a"
     sms_body = f"{_gw_label()} DOWN {hhmm_now} last ok {hhmm_last}"
+    if _sms_cmd_enabled() and _twilio_poll_creds():
+        email_body += ("\n\nReply to the text with STACK <PIN> to restart the BPQ stack, "
+                       "or STATUS <PIN>.")
+        sms_body += ". Reply STACK + PIN to restart"
 
     _send_alert(subj, email_body, sms_body, "outage alert")
 
@@ -1490,7 +1494,7 @@ def _send_modem_alerts_batch(events):
         # Only advertise replies where they can come back: Verizon's gateway
         # delivers our texts but did not pass Jason's reply back as email
         # (tested 2026-10-31 20:30), so the IMAP path can't be relied on.
-        if _sms_cmd_enabled() and _twilio_ready():
+        if _sms_cmd_enabled() and _twilio_poll_creds():
             email_body +=("\n\nReply to the text with DW <PIN> to restart Direwolf only, "
                            "STACK <PIN> for the full BPQ stack, or STATUS <PIN>.")
             sms_body += ". Reply DW/STACK/STATUS + PIN"
@@ -1876,18 +1880,47 @@ def _poll_imap_commands():
     return found
 
 
+def _twilio_poll_creds():
+    """(account_sid, auth_token, our_number, operator_number) for reading the
+    operator's replies from Twilio, or None. Uses this cfg's own twilio_* values
+    when set; otherwise, when alerts go out through notify-hub with a Twilio SMS
+    provider, the hub's keys, sending number and the bpq-dashboard contact's
+    phone -- the alert texts then come from that number, so replies land there."""
+    if _twilio_ready():
+        num = _sms_number()
+        return (_notify_cfg["twilio_sid"], _notify_cfg["twilio_token"],
+                _notify_cfg["twilio_from"],
+                "+1" + num if len(num) == 10 else _notify_cfg["sms_to"])
+    if _hub_cfg is None or (_hub_cfg.sms or {}).get("kind") != "twilio":
+        return None
+    try:
+        proj  = _hub_cfg.projects["bpq-dashboard"]
+        phone = next((_hub_cfg.contacts[c].phone for c in proj.to
+                      if c in _hub_cfg.contacts and _hub_cfg.contacts[c].phone), "")
+        ours  = (_hub_cfg.sms or {}).get("from", "")
+        if not (phone and ours):
+            return None
+        return (_hub_cfg.secret("TWILIO_ACCOUNT_SID"),
+                _hub_cfg.secret("TWILIO_AUTH_TOKEN"), ours, phone)
+    except Exception as e:
+        if _sms_poll_errors.get("hub creds") != str(e):
+            _sms_poll_errors["hub creds"] = str(e)
+            _log_notification(f"command poll: notify-hub Twilio keys unavailable: "
+                              f"{type(e).__name__}: {e}")
+        return None
+
+
 def _poll_twilio_commands():
-    """Inbound texts from the operator's number to twilio_from, via the
+    """Inbound texts from the operator's number to our Twilio number, via the
     Messages list API. Returns [(sid, age_s, text)]."""
     from email.utils import parsedate_to_datetime
-    q = urlencode({"To": _notify_cfg["twilio_from"],
-                   "From": "+1" + _sms_number() if len(_sms_number()) == 10
-                           else _notify_cfg["sms_to"],
-                   "PageSize": 20})
-    url = (f"https://api.twilio.com/2010-04-01/Accounts/"
-           f"{_notify_cfg['twilio_sid']}/Messages.json?{q}")
-    auth = base64.b64encode(
-        f"{_notify_cfg['twilio_sid']}:{_notify_cfg['twilio_token']}".encode()).decode()
+    creds = _twilio_poll_creds()
+    if not creds:
+        return []
+    sid, token, ours, operator = creds
+    q = urlencode({"To": ours, "From": operator, "PageSize": 20})
+    url = f"https://api.twilio.com/2010-04-01/Accounts/{sid}/Messages.json?{q}"
+    auth = base64.b64encode(f"{sid}:{token}".encode()).decode()
     req = Request(url)
     req.add_header("Authorization", f"Basic {auth}")
     with urlopen(req, timeout=15) as r:
@@ -1910,7 +1943,7 @@ def _sms_command_thread():
     first = True
     while True:
         sources = [("email reply", _poll_imap_commands)]
-        if _twilio_ready():
+        if _twilio_poll_creds():
             sources.append(("Twilio", _poll_twilio_commands))
         for label, poll in sources:
             try:
