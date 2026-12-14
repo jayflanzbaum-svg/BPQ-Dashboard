@@ -3238,8 +3238,9 @@ stations.forEach(st=>{{
   m.addTo(map);mkrs.push(m);
 }});
 // ── Live links: animated dashed line home <-> everyone connected right now ──
-// dashboard_server.py reads BPQ32's Sessions table (/Node/Users.html) and
-// serves it at /api/live-sessions; we poll every 5 s. Lines flow toward home
+// dashboard_server.py reads BPQ32's Sessions table (/Node/Users.html), the
+// VARA port pages, the Telnet log (mesh users) and the modems' AGW monitor,
+// and serves the result at /api/live-sessions; we poll every 5 s. Lines flow toward home
 // for inbound sessions and away from it for ones we started (Downlink).
 (function(){{
   const SELF=new Set({json.dumps(sorted({HOME_CALL.upper(), OP_CALL.upper()}))});
@@ -3248,7 +3249,8 @@ stations.forEach(st=>{{
   const byCall={{}};
   stations.forEach(s=>{{ if(s.type!=='home') byCall[String(s.call).split('-')[0].toUpperCase()]=s; }});
   const ind=document.getElementById('live-ind');
-  const live={{}};   // base call -> {{line, ring}}
+  const live={{}};   // base call (or 'mesh:'+call) -> {{line, ring}}
+  const MESH_COL='#e11d48';   // rose: MeshCore, as elsewhere on the dashboard
   // Great-circle points so long HF paths bend the way the signal really goes.
   function arc(a,b,n){{
     const R=Math.PI/180, la1=a[0]*R, lo1=a[1]*R, la2=b[0]*R, lo2=b[1]*R;
@@ -3282,25 +3284,38 @@ stations.forEach(st=>{{
     const want={{}};
     (d.links||[]).forEach(l=>{{
       const base=String(l.base||'').toUpperCase();
-      if(!base||SELF.has(base)||want[base]) return;
+      // Mesh users (MeshCore bridge) show even when the call is our own:
+      // N8FLA on the mesh is a real session, drawn as a ring on home.
+      const key=l.mesh?'mesh:'+String(l.call).toUpperCase():base;
+      if(!base||want[key]||(!l.mesh&&SELF.has(base))) return;
       const st=byCall[base];
       const lat=st?st.lat:l.lat, lng=st?st.lng:l.lng;
-      if(lat==null||lng==null){{ want[base]={{l,noGeo:true}}; return; }}
-      want[base]={{l,lat,lng,type:st?st.type:'guest'}};
+      if(l.mesh&&(SELF.has(base)||lat==null||lng==null)){{ want[key]={{l,atHome:true,lat:HOME.lat,lng:HOME.lng,type:'mesh'}}; return; }}
+      if(lat==null||lng==null){{ want[key]={{l,noGeo:true}}; return; }}
+      want[key]={{l,lat,lng,type:l.mesh?'mesh':(st?st.type:'guest')}};
     }});
-    Object.keys(live).forEach(b=>{{ if(!want[b]){{ map.removeLayer(live[b].line); map.removeLayer(live[b].ring); delete live[b]; }} }});
+    Object.keys(live).forEach(b=>{{ if(!want[b]){{ if(live[b].line) map.removeLayer(live[b].line); map.removeLayer(live[b].ring); delete live[b]; }} }});
     Object.entries(want).forEach(([b,w])=>{{
       if(w.noGeo||live[b]) return;
+      const col=w.type==='mesh'?MESH_COL:(COL[w.type]||'#22c55e');
+      const tip=`<b>${{esc(w.l.call)}}</b> — ${{esc(w.l.kind)}} &harr; ${{esc(w.l.peer)}}`+
+                (w.l.since?`<br><span style="color:#94a3b8">since ${{esc(w.l.since)}}</span>`:'')+
+                (w.l.location&&!w.atHome?`<br><span style="color:#94a3b8">${{esc(w.l.location)}}</span>`:'');
+      if(w.atHome){{
+        // No distance to draw: a pulsing ring around home, with the tooltip.
+        const ring=L.circleMarker([HOME.lat,HOME.lng],{{radius:16,color:col,weight:3,fill:false,dashArray:'4 4',className:'live-ring',interactive:true}}).addTo(map);
+        ring.bindTooltip(tip,{{sticky:true}});
+        live[b]={{line:null,ring}};
+        return;
+      }}
       const pts=arc([HOME.lat,HOME.lng],[w.lat,w.lng],48);
-      const col=COL[w.type]||'#22c55e';
       const line=L.polyline(w.l.dir==='out'?pts:pts.slice().reverse(),
         {{color:col,weight:3,opacity:.95,dashArray:'8 10',className:'live-link',interactive:true}}).addTo(map);
-      line.bindTooltip(`<b>${{esc(w.l.call)}}</b> — ${{esc(w.l.kind)}} &harr; ${{esc(w.l.peer)}}`+
-                       (w.l.location?`<br><span style="color:#94a3b8">${{esc(w.l.location)}}</span>`:''),{{sticky:true}});
+      line.bindTooltip(tip,{{sticky:true}});
       const ring=L.circleMarker([w.lat,w.lng],{{radius:9,color:col,weight:2,fill:false,className:'live-ring',interactive:false}}).addTo(map);
       live[b]={{line,ring}};
     }});
-    if(d.ok) setInd(Object.keys(want).map(b=>want[b].l.call+(want[b].noGeo?' (no location)':'')));
+    if(d.ok) setInd(Object.values(want).map(w=>(w.l.mesh?'Mesh ':'')+w.l.call+(w.noGeo?' (no location)':'')));
   }}
   pollLive();
   setInterval(pollLive,5000);
