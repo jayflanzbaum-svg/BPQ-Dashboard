@@ -822,6 +822,10 @@ def _load_modem_cfg():
                 # [app:BPQMail] only: its Mail folder, scanned for crash-trigger
                 # messages before each relaunch (see _quarantine_bad_mail).
                 "mail_dir":    s.get("mail_dir", fallback="").strip(),
+                # VARA-type modems (Data2G): seconds a connect may sit at
+                # "Connecting to X" with nothing new in the driver log before
+                # the session is aborted and the TNC restarted. 0 = off.
+                "stuck_connect_s": s.getint("stuck_connect_s", fallback=0),
             })
         if _modems:
             print(f"  Modem monitoring: {', '.join(m['name'] for m in _modems)}")
@@ -1585,6 +1589,108 @@ def _apply_modem_result(m):
     return (name, alert, attempt_no, mtype) if alert else None
 
 
+# ─── Stuck outbound connect (Data2G) ──────────────────────────────────────────
+# BPQ32 has no connect timeout of its own for a VARA-type driver: after
+# "C <call>" it waits for the modem to say CONNECTED or failed. A modem that
+# is running and answering BPQ32 but has gone deaf (2026-12-14: Data2G after
+# the FT-991A USB audio dropped at 09:35) never says either, so the BBS
+# forward sat at "Connecting to K5DAT-1" holding the shared HF radio (scan
+# stopped, VARA HF interlocked) until the node's IDLETIME (720 s) dropped the
+# idle BBS stream -- about 13 minutes per attempt, and the BBS kept retrying.
+# The probe above can't see it: the process runs and the TNC link is up.
+# This watches the port page instead: "Connecting to X" for stuck_connect_s
+# with no new line in the driver log -> Abort Session, then Kill and Restart
+# TNC (the same POSTs as the links on BPQ32's port page), and a text.
+STUCK_RESTART_GAP = 600       # s: at most one TNC restart per modem in this window
+_stuck_state = {}             # modem name -> {"far", "since", "log", "log_t", "acted"}
+
+
+def _parse_connecting(page):
+    """Driver page -> (driver_log_text, far call or None). far is set while the
+    TNC State line reads '<ours> Connecting to <far>'."""
+    import re, html as _h
+    ta = re.search(r"<textarea[^>]*>(.*?)</textarea>", page, re.S | re.I)
+    log_text = ta.group(1) if ta else ""
+    text = " ".join(_h.unescape(re.sub(r"<[^>]*>", " ", re.sub(r"<textarea.*?</textarea>", " ", page, flags=re.S | re.I))).split())
+    m = re.search(r"TNC State\s+\S+\s+Connecting to\s+(\S+)", text, re.I)
+    return log_text, (m.group(1).upper() if m else None)
+
+
+def _port_action(bpq_port, action, timeout=8):
+    """POST one of BPQ32's port-page actions (Abort | Kill | KillRestart) to
+    /Node/PortAction?N, exactly what the page's own links send. BPQ32 accepts
+    it from this machine without a login (HTTPcode.c: LOCAL)."""
+    req = Request(f"http://127.0.0.1:8010/Node/PortAction?{bpq_port}",
+                  data=action.encode(), method="POST")
+    with urlopen(req, timeout=timeout) as r:
+        r.read()
+
+
+def _check_stuck_connect(m, now=None, fetch=None, act=None, alert=None, pause=3):
+    """One look at a VARA-type port for a stuck outbound connect. Returns what
+    it did: None, 'abort' or 'abort+restart'. fetch/act/alert are for tests."""
+    limit = m.get("stuck_connect_s") or 0
+    port  = m.get("bpq_port")
+    name  = m.get("name", "?")
+    if limit <= 0 or not port:
+        return None
+    now = now or time.time()
+    fetch = fetch or (lambda: urlopen(f"http://127.0.0.1:8010/Node/Port?{port}",
+                                      timeout=MODEM_PROBE_TIMEOUT + 8).read().decode("utf-8", "ignore"))
+    act   = act or (lambda a: _port_action(port, a))
+    alert = alert or _send_alert
+    try:
+        log_text, far = _parse_connecting(fetch())
+    except Exception as e:
+        _log_modem(name, f"stuck-connect check: port page error: {e}")
+        return None
+    st = _stuck_state.get(name)
+    if not far:
+        if st and st.get("far"):
+            _stuck_state[name] = {"far": None, "last_restart": st.get("last_restart", 0)}
+        return None
+    if not st or st.get("far") != far:
+        st = _stuck_state[name] = {"far": far, "since": now, "log": log_text, "log_t": now,
+                                   "acted": False,
+                                   "last_restart": (st or {}).get("last_restart", 0)}
+        return None
+    if log_text != st["log"]:                  # the modem is still saying things: not deaf
+        st["log"], st["log_t"] = log_text, now
+    quiet = now - max(st["since"], st["log_t"])
+    if st["acted"] or quiet < limit:
+        return None
+    if _in_maintenance() or _alerts_paused() or _stack_stopped():
+        return None
+    st["acted"] = True
+    mins = (now - st["since"]) / 60
+    did = "abort"
+    try:
+        act("Abort")
+        _log_modem(name, f"stuck connect to {far} for {mins:.1f} min with a silent driver log: Abort Session sent")
+        if now - st.get("last_restart", 0) >= STUCK_RESTART_GAP:
+            time.sleep(pause)            # let BPQ32 drop the session before killing the TNC
+            act("KillRestart")
+            st["last_restart"] = now
+            did = "abort+restart"
+            _log_modem(name, "Kill and Restart TNC sent")
+    except Exception as e:
+        _log_modem(name, f"stuck-connect action failed: {type(e).__name__}: {e}")
+        did += " (failed)"
+    _log_notification(f"{name}: stuck connect to {far} ({mins:.0f} min) -> {did}")
+    subj = f"{name} stuck connecting to {far} — " + ("aborted and restarted" if "restart" in did else "aborted")
+    body = (f"{name} (BPQ port {port}) sat at 'Connecting to {far}' for {mins:.0f} minutes "
+            f"with nothing new in its driver log, holding the shared HF radio (scan stopped). "
+            f"The dashboard sent Abort Session" + (" and Kill and Restart TNC" if "restart" in did else "")
+            + f" at {_ts_now_pretty()}." + (" The action FAILED: see modem.log." if "failed" in did else ""))
+    sms = _call_prefix() + f"{name} stuck calling {far} {mins:.0f}m: " + ("aborted+restarted" if "restart" in did else "aborted")
+    if _notify_cfg.get("enabled"):
+        try:
+            alert(subj, body, sms, "stuck connect")
+        except Exception as e:
+            _log_modem(name, f"stuck-connect alert failed: {e}")
+    return did
+
+
 def _probe_all_modems():
     """Probe every modem, then send at most ONE combined alert for whatever
     fired this pass — see _send_modem_alerts_batch. Down-type events get a
@@ -1597,6 +1703,8 @@ def _probe_all_modems():
                 events.append((ev, m))
             elif m.get("type") == "soundmodem" and m.get("autorestart"):
                 _check_soundmodem_audio(m)
+            if m.get("stuck_connect_s"):
+                _check_stuck_connect(m)
         except Exception as e:
             print(f"  Modem probe error ({m.get('name')}): {e}")
             _log_modem(m.get("name", "?"), f"probe error: {type(e).__name__}: {e}")
