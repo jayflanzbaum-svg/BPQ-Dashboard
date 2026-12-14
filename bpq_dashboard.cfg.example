@@ -266,6 +266,19 @@ displayfusion_profile =
 # autorestart  = false           ; VARA is usually owned by BPQ32 itself —
 #                                 ; leave false and use the full-stack restart instead
 #
+# [modem:Data2G]
+# enabled         = true
+# type            = vara            ; Data2G uses BPQ32's VARA driver
+# bpq_port        = 5
+# autorestart     = false
+# stuck_connect_s = 180             ; an outbound connect stuck at "Connecting to X"
+#                                    ; this long, with nothing new in the port's
+#                                    ; driver log, is aborted and the TNC restarted
+#                                    ; (Abort Session + Kill and Restart TNC), with a
+#                                    ; text. BPQ32 itself has no such timeout, so a
+#                                    ; deaf modem otherwise holds the shared radio
+#                                    ; until IDLETIME. 0 or absent = off.
+#
 # [modem:SoundModem]
 # enabled      = true
 # type         = soundmodem      ; UZ7HO soundmodem.exe; alive = the exe is running
