@@ -1010,6 +1010,10 @@ def parse_bbs_log(files, s: Stats):
             if peer_attempt and current_peer:
                 if ok_re.search(line):
                     s.forward_peers[current_peer]["successes"] += 1
+                    # An outbound forward we started still means the peer was active that day
+                    # (map pin + date filter); it is not an inbound caller.
+                    if line_date6:
+                        s.record_active(current_peer, line_date6)
                     if current_peer in s.forward_peers_daily and line_iso in s.forward_peers_daily.get(current_peer, {}):
                         s.forward_peers_daily[current_peer][line_iso]["successes"] += 1
                     # If no frequency was set for this attempt, detect NETROM from the } pattern
@@ -1490,7 +1494,16 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
         caller_rows = "<div style='color:#94a3b8;font-size:.8rem;padding:8px 0'>No guest users in this period.</div>"
 
     # Inbound forwarder rows
-    top_fwd = sorted(inbound_forwarders.items(), key=lambda x: x[1]["connects"], reverse=True)[:9]
+    # Configured partners we only reached by calling THEM (outbound forwards) never
+    # appear in bbs_callers; list them too, counted by successful outbound connects.
+    _inb_bases = {strip_ssid(k) for k in inbound_forwarders}
+    _fwd_items = list(inbound_forwarders.items())
+    _out_only  = set()
+    for _peer, _pv in s.forward_peers.items():
+        if _pv.get("successes", 0) > 0 and strip_ssid(_peer) in s.inbound_b2_calls and strip_ssid(_peer) not in _inb_bases:
+            _fwd_items.append((_peer, {"connects": _pv["successes"], "modes": set(_pv.get("modes", ())), "freqs": ()}))
+            _out_only.add(_peer)
+    top_fwd = sorted(_fwd_items, key=lambda x: x[1]["connects"], reverse=True)[:9]
     max_fwd = top_fwd[0][1]["connects"] if top_fwd else 1
     inbound_fwd_rows = ""
     for call, cv in top_fwd:
@@ -1499,7 +1512,7 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
         rx    = msgs.get("received", 0)
         tx    = msgs.get("sent", 0)
         w     = pct(cv["connects"], max_fwd)
-        msg_str   = f"+{rx} rcvd / {tx} sent" if (rx or tx) else ""
+        msg_str   = f"+{rx} rcvd / {tx} sent" if (rx or tx) else ("we called them" if call in _out_only else "")
         dates_str = ",".join(sorted(s.station_dates.get(base, set())))
         inbound_fwd_rows += (
             f"<div class='br partner-bar' data-dates='{dates_str}'>"
@@ -1516,7 +1529,7 @@ def build_html(s: Stats, geo: dict, days: int, email_overrides: dict = None,
 
     # Updated unique counts
     n_bbs_callers      = len(interactive_callers)
-    n_inbound_forwarders = len(inbound_forwarders)
+    n_inbound_forwarders = len(inbound_forwarders) + len(_out_only)
 
     # peer rows — with mode tags derived from RADIO frequency lines
     _peer_mode_cls = MODE_TAG_CLS
@@ -3228,6 +3241,7 @@ const LOPTS ={{maxZoom:19,maxNativeZoom:16,pane:'shadowPane'}};
 let tl=L.tileLayer(TLIGHT,TOPTS).addTo(map);
 let tlab=L.tileLayer(LLIGHT,LOPTS).addTo(map);
 const mkrs=[];
+let liveBases=new Set();   // base calls connected right now: their pins stay visible whatever the date filter says
 stations.forEach(st=>{{
   const m=L.marker([st.lat,st.lng],{{icon:mkIcon(st.type)}});
   m.bindPopup(`<div style="font-family:Inter,sans-serif;min-width:170px;font-size:13px">
@@ -3317,6 +3331,8 @@ stations.forEach(st=>{{
       const ring=L.circleMarker([w.lat,w.lng],{{radius:9,color:col,weight:2,fill:false,className:'live-ring',interactive:false}}).addTo(map);
       live[b]={{line,ring}};
     }});
+    const nb=new Set(Object.keys(want).filter(k=>!k.startsWith('mesh:')));
+    if([...nb].sort().join()!==[...liveBases].sort().join()){{ liveBases=nb; if(typeof applyMapFilter==='function') applyMapFilter(); }}
     if(d.ok) setInd(Object.values(want).map(w=>(w.l.mesh?'Mesh ':'')+w.l.call+(w.noGeo?' (no location)':'')));
   }}
   pollLive();
@@ -3792,8 +3808,9 @@ function applyMapFilter() {{
       ||(f==='guest'   &&(t==='guest'  ||t==='home'||t==='multi'))
       ||(f==='partner' &&(t==='partner'||t==='home'||t==='multi'))
       ||(f==='gw'      &&(t==='gw'     ||t==='home'||t==='multi'));
-    const dateOk=stationActiveInRange(m.stData,_dfFrom,_dfTo,_dfAll);
-    const show=typeOk&&dateOk;
+    const isLive=liveBases.has(String(m.stData.call).split('-')[0].toUpperCase());
+    const dateOk=isLive||stationActiveInRange(m.stData,_dfFrom,_dfTo,_dfAll);
+    const show=(typeOk||isLive)&&dateOk;
     show?(map.hasLayer(m)||m.addTo(map)):(map.hasLayer(m)&&map.removeLayer(m));
   }});
 }}
