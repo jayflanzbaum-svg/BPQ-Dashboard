@@ -35,6 +35,14 @@
 # Optional; this is the default.
 # [live]
 # agw = 127.0.0.1:8000, 127.0.0.1:8020
+# VARA-driver ports whose /Node/Port?N page is read for the far station on
+# every poll. Default: every DRIVER=VARA port in bpq32.cfg (VARA HF, VARA FM,
+# Data2G).
+# vara_ports = 3, 4, 5
+# Calls never drawn as live links. The chat server's node partners
+# (OtherChatNodes in chatconfig.cfg) are always hidden: those links stay up
+# around the clock and are not user sessions.
+# hide_calls = WB4MOZ-11
 
 [station]
 home_call = N0CALL

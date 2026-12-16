@@ -2423,14 +2423,19 @@ def _qrz_geo_lookup(base):
             "location": g.get("location", "") or g.get("grid", "")}
 
 
-def parse_live_sessions(page):
+def parse_live_sessions(page, hidden=()):
     """Sessions table of /Node/Users.html -> [{call, base, kind, dir, left, right}],
-    one entry per callsign seen in a row (deduped by call)."""
+    one entry per callsign seen in a row (deduped by call). A row that names
+    any call in `hidden` (chat-server node links, see _hidden_calls) is skipped."""
     tail = page.rsplit("Sessions</h2>", 1)[-1] if "Sessions</h2>" in page else ""
     import html as _html
     out, seen = [], set()
     for left, right in _SESS_ROW_RE.findall(tail):
         left, right = _html.unescape(left).strip(), _html.unescape(right).strip()
+        row_calls = {m.group(1) + (m.group(2) or "")
+                     for m in _CALL_RE.finditer((left + " " + right).upper())}
+        if hidden and row_calls & hidden:
+            continue
         for side, other in ((left, right), (right, left)):
             kind = side.split("(", 1)[0].strip() or "Session"
             inner = " ".join(_re.findall(r"\(([^)]*)\)", side))
@@ -2443,6 +2448,163 @@ def parse_live_sessions(page):
                             "dir": "out" if kind.lower().startswith("downlink") else "in",
                             "peer": other, "left": left, "right": right})
     return out
+
+
+# Every distinct Sessions-table row is written to bpq_live_sessions.log once
+# while it lasts, so when a connection fails to show on the map we can see
+# exactly how BPQ32 listed it (2026-12-13: a BBS forward to N4SD-11 over VARA
+# HF never appeared and nothing recorded what the table said).
+_rows_logged = set()
+
+
+def _log_new_rows(page):
+    tail = page.rsplit("Sessions</h2>", 1)[-1] if "Sessions</h2>" in page else ""
+    import html as _html
+    rows = {(_html.unescape(l).strip(), _html.unescape(r).strip())
+            for l, r in _SESS_ROW_RE.findall(tail)}
+    for left, right in sorted(rows - _rows_logged):
+        _log_live(f"session row: {left} <--> {right}")
+    _rows_logged.clear()
+    _rows_logged.update(rows)
+
+
+# ── BPQ32 config files next to the logs (bpq32.cfg, chatconfig.cfg) ─────────
+_bpq_files = {"t": 0.0, "vara_ports": {}, "chat_nodes": set()}
+
+
+def _bpq_dir():
+    return Path(_bpq_log_dir()).parent
+
+
+def _bpq_files_info():
+    """{vara_ports: {port: mode}, chat_nodes: {call}}, re-read every 5 min.
+    VARA-driver ports (VARA HF, VARA FM, Data2G) come from bpq32.cfg; the
+    chat-server node partners (OtherChatNodes = "MOZCHT:WB4MOZ-11") from
+    chatconfig.cfg. [live] vara_ports / hide_calls in bpq_dashboard.cfg
+    override / add to them."""
+    now = time.time()
+    if now - _bpq_files["t"] < 300:
+        return _bpq_files
+    d = _bpq_dir()
+    vara, chat = {}, set()
+    try:
+        import bpq_dashboard as bd
+        cfg = configparser.ConfigParser()
+        cfg.read(CFG_FILE)
+        bpq_cfg = cfg.get("modes", "bpq_cfg", fallback="").strip() or str(d / "bpq32.cfg")
+        if Path(bpq_cfg).exists():
+            vara = {p: m for p, m in bd.load_port_modes(bpq_cfg).items()
+                    if m in ("VARA HF", "VARA FM", bd.MODE_DATA2G)}
+        override = cfg.get("live", "vara_ports", fallback="").strip()
+        if override:
+            vara = {int(x): vara.get(int(x), "VARA") for x in _re.findall(r"\d+", override)}
+        chat |= {c.strip().upper() for c in
+                 cfg.get("live", "hide_calls", fallback="").split(",") if c.strip()}
+    except Exception as e:
+        _log_live(f"bpq32.cfg / [live] read failed: {type(e).__name__}: {e}")
+    try:
+        txt = (d / "chatconfig.cfg").read_text(encoding="latin-1")
+        m = _re.search(r'OtherChatNodes\s*=\s*"([^"]*)"', txt)
+        if m:
+            for part in _re.split(r"(?:\\r|\\n|\s)+", m.group(1)):
+                call = part.split(":", 1)[-1].strip().upper()
+                if _CALL_RE.fullmatch(call):
+                    chat.add(call)
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        _log_live(f"chatconfig.cfg read failed: {type(e).__name__}: {e}")
+    _bpq_files.update(t=now, vara_ports=vara, chat_nodes=chat)
+    return _bpq_files
+
+
+def _hidden_calls():
+    return _bpq_files_info()["chat_nodes"]
+
+
+# ── Mesh users (MeshCore bridge logged in over BPQ32 telnet) ────────────────
+# The bridge signs each mesh user in with their own telnet account
+# (n8fla-mesh -> N8FLA, ke4jq-mesh -> KE4JQ ...). The Sessions table only says
+# 'Telnet(N8FLA)', and N8FLA is our own call, so the map hid it. The Telnet
+# log (LOCAL time, dd/mm/yyyy) names the login, so we follow it: a stream is a
+# mesh session from 'User=<name with mesh>' + 'Call Accepted Callsign=CALL'
+# until that stream logs 'Disconnected' or is reused for a new connect.
+_TEL_RE = _re.compile(r"^\d{2}/\d{2}/\d{4} (\d{2}:\d{2}:\d{2})\s+(\d+)\s+(.*)$")
+_mesh = {"file": None, "pos": 0, "pending": {}, "open": {}}
+_mesh_lock = threading.Lock()
+
+
+def _mesh_user_re():
+    try:
+        cfg = configparser.ConfigParser()
+        cfg.read(CFG_FILE)
+        names = [u.strip() for u in cfg.get("modes", "mesh_users", fallback="").split(",") if u.strip()]
+        if names:
+            return _re.compile("^(?:" + "|".join(_re.escape(u) for u in names) + ")$", _re.I)
+    except Exception:
+        pass
+    return _re.compile(r"mesh", _re.I)
+
+
+def mesh_feed(lines, user_re):
+    """Update _mesh['open'] (stream -> {call, user, since}) from Telnet log lines."""
+    pend, open_ = _mesh["pending"], _mesh["open"]
+    for line in lines:
+        m = _TEL_RE.match(line.strip())
+        if not m:
+            continue
+        hms, stream, rest = m.groups()
+        if rest.startswith("Disconnected") or "Incoming Connect" in rest:
+            pend.pop(stream, None)
+            open_.pop(stream, None)
+            continue
+        um = _re.search(r"\bUser=(\S+)", rest)
+        if um:
+            pend[stream] = um.group(1)
+            continue
+        cm = _re.search(r"Call Accepted Callsign=(\S+)", rest)
+        if cm:
+            user = pend.pop(stream, "")
+            if user_re.search(user):
+                open_[stream] = {"call": cm.group(1).upper(), "user": user, "since": hms}
+
+
+def mesh_current():
+    """Open mesh sessions [{call, user, since}], reading new Telnet log lines."""
+    with _mesh_lock:
+        try:
+            fp = Path(_bpq_log_dir()) / f"Telnet_{datetime.now():%y%m%d}.log"
+            if _mesh["file"] != str(fp):
+                # New day's file (or first call): sessions open at midnight carry
+                # over; on the first call read only the last 4 MB (the file
+                # grows ~17 MB a day, mostly HTTP connects).
+                first = _mesh["file"] is None
+                _mesh["file"], _mesh["pos"] = str(fp), 0
+                if first and fp.exists():
+                    _mesh["pos"] = max(0, fp.stat().st_size - 4 * 1024 * 1024)
+            if fp.exists():
+                size = fp.stat().st_size
+                if size < _mesh["pos"]:
+                    _mesh["pos"] = 0
+                if size > _mesh["pos"]:
+                    with open(fp, "rb") as f:
+                        f.seek(_mesh["pos"])
+                        data = f.read(size - _mesh["pos"])
+                    cut = data.rfind(b"\n") + 1      # leave a half-written line for next time
+                    _mesh["pos"] += cut
+                    mesh_feed(data[:cut].decode("latin-1").splitlines(), _mesh_user_re())
+        except Exception as e:
+            _log_live(f"Telnet log read failed: {type(e).__name__}: {e}")
+        return list(_mesh["open"].values())
+
+
+def _bpq_log_dir():
+    try:
+        cfg = configparser.ConfigParser()
+        cfg.read(CFG_FILE)
+        return cfg.get("station", "log_dir", fallback=LOG_DIR)
+    except Exception:
+        return LOG_DIR
 
 
 # ── AX.25 links seen on the air (Direwolf / soundmodem AGW monitor) ──────────
@@ -2641,28 +2803,45 @@ def parse_port_status(page):
             "freq": f.group(1) if f else "", "snr": s.group(1) if s else ""}
 
 
-def _attached_port_links(links):
-    """Far stations of 'Attached to Port N' sessions, read from each port's page."""
+def _port_links(links, hidden=()):
+    """Far stations connected on the VARA-driver ports (VARA HF, VARA FM,
+    Data2G), read from each port's own page. Every such port from bpq32.cfg is
+    read on every poll, plus any port an 'Attached to Port N' row names: the
+    Sessions table does not always name the far station of a VARA session
+    (sysop ATTACH sessions, 2026-11-27; a BBS forward to N4SD-11, 2026-12-13,
+    never reached the map), but the port page always does while it is up."""
     out, seen = [], {l["call"] for l in links}
-    ports = sorted({m.group(1) for l in links
-                    for m in _ATTACHED_RE.finditer(l.get("left", "") + " " + l.get("right", ""))})
-    for port in ports:
+    modes = dict(_bpq_files_info()["vara_ports"])
+    for l in links:
+        for m in _ATTACHED_RE.finditer(l.get("left", "") + " " + l.get("right", "")):
+            modes.setdefault(int(m.group(1)), "")
+    for port in sorted(modes):
         try:
-            with urlopen(f"http://127.0.0.1:8010/Node/Port?{port}", timeout=4) as r:
+            with urlopen(f"http://127.0.0.1:8010/Node/Port?{port}", timeout=3) as r:
                 st = parse_port_status(r.read().decode("utf-8", errors="ignore"))
         except Exception as e:
-            _log_live(f"BPQ32 Port?{port} status fetch failed: {type(e).__name__}: {e}")
+            key = f"port{port}"
+            msg = f"{type(e).__name__}: {e}"
+            if _port_errs.get(key) != msg:
+                _log_live(f"BPQ32 Port?{port} status fetch failed: {msg}")
+                _port_errs[key] = msg
             continue
-        if not st or st["far"] in seen:
+        _port_errs.pop(f"port{port}", None)
+        if not st or st["far"] in seen or st["far"] in hidden:
             continue
         seen.add(st["far"])
         detail = " ".join(x for x in (st["freq"] and f"{st['freq']} MHz",
                                       st["snr"] and f"S/N {st['snr']}") if x)
+        mode = modes[port]
         out.append({"call": st["far"], "base": st["far"].split("-")[0],
-                    "kind": f"Port {port}", "dir": st["dir"], "peer": st["ours"],
+                    "kind": f"{mode} (Port {port})" if mode else f"Port {port}",
+                    "dir": st["dir"], "peer": st["ours"],
                     "left": st["ours"], "right": st["far"] + (f" ({detail})" if detail else ""),
-                    "port": int(port), "freq": st["freq"], "snr": st["snr"]})
+                    "port": port, "freq": st["freq"], "snr": st["snr"]})
     return out
+
+
+_port_errs = {}
 
 
 def get_live_sessions():
@@ -2670,11 +2849,12 @@ def get_live_sessions():
         now = time.time()
         if _live_cache["data"] is not None and now - _live_cache["t"] < LIVE_SESS_TTL:
             return _live_cache["data"]
+        hidden = _hidden_calls()
         try:
             with urlopen(LIVE_SESS_URL, timeout=4) as r:
                 page = r.read().decode("utf-8", errors="ignore")
-            links = parse_live_sessions(page)
-            links += _attached_port_links(links)
+            _log_new_rows(page)
+            links = parse_live_sessions(page, hidden)
             data = {"ok": True, "ts": now, "links": links}
             _live_last_err["msg"] = ""
         except Exception as e:
@@ -2684,11 +2864,24 @@ def get_live_sessions():
                 _live_last_err["msg"] = msg
             links = []
             data = {"ok": False, "ts": now, "links": links, "error": msg}
+        if data["ok"]:
+            links += _port_links(links, hidden)
+        # Mesh users: re-label their Telnet row, or add one if the table
+        # did not name them. Flagged so the page shows them even when the
+        # call is our own (N8FLA on the mesh).
+        for ms in mesh_current():
+            row = next((l for l in links if l["call"] == ms["call"]), None)
+            if row is None:
+                row = {"call": ms["call"], "base": ms["call"].split("-")[0], "dir": "in",
+                       "left": ms["user"], "right": "Telnet"}
+                links.append(row)
+            row.update(kind="Mesh", mesh=True, peer=f"mesh login {ms['user']}",
+                       since=ms["since"])
         # On-air AX.25 links (apps that bypass BPQ32, e.g. GrayBAT) — still
         # shown when BPQ32 itself is down.
         seen = {l["call"] for l in links}
         for (ours, far), l in ax25_current(now):
-            if far in seen:
+            if far in seen or far in hidden:
                 continue
             seen.add(far)
             links.append({"call": far, "base": far.split("-")[0], "kind": "AX.25 link",
